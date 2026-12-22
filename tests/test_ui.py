@@ -1,0 +1,1232 @@
+import io
+import itertools
+import json
+import os
+import subprocess
+import sys
+import traceback
+from pathlib import Path
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+os.environ.setdefault("QT_QPA_FONTDIR", os.path.join(os.environ.get("WINDIR", ""), "Fonts"))
+
+import pikepdf
+import pytest
+from conftest import ARIAL, arial_pdf, paragraphs, raw_pdf, standard, with_xmp
+from PySide6.QtCore import QPoint, QPointF, QRect, QSettings, Qt, QTimer
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import (
+    QAbstractButton,
+    QApplication,
+    QLabel,
+    QLineEdit,
+    QMessageBox,
+    QWidget,
+)
+from test_partly_shared import invoices
+from test_shared import letterhead
+
+from samesamepdf import metadata as M
+from samesamepdf.document import Document
+from samesamepdf.ui import theme
+from samesamepdf.ui.app import Window
+from samesamepdf.ui.widgets import Elided
+
+
+@pytest.fixture(scope="session")
+def app():
+    a = QApplication.instance() or QApplication([])
+    theme.apply(a)
+    return a
+
+
+@pytest.fixture
+def win(app, tmp_path, monkeypatch):
+    path = tmp_path / "a.pdf"
+    path.write_bytes(standard())
+    w = Window(QSettings(str(tmp_path / "s.ini"), QSettings.Format.IniFormat))
+    faults = []         # Qt carries on after an error in a handler, so a test would not notice
+    monkeypatch.setattr(sys, "excepthook", lambda *e: faults.append(e))
+    w.show()
+    w.open(str(path))
+    QTest.qWait(30)
+    yield w
+    w.doc = None
+    w.close()
+    assert not faults, "".join(traceback.format_exception(*faults[0]))
+
+
+def click(win, text):
+    """Click the first letter of a line on the page itself."""
+    c = win.edit.canvas
+    line = next(ln for ln in win.doc.page_text(0).lines if text in ln.text)
+    q = c.quad(0, line, line.x0, line.x0 + 1).boundingRect().center()
+    QTest.mouseClick(c.viewport(), Qt.MouseButton.LeftButton, pos=QPoint(int(q.x()), int(q.y())))
+    return line
+
+
+def test_type_on_the_page_and_save(win):
+    click(win, "March")
+    f = win.edit.field
+    assert f.text() == "Statement for March (page one)"
+    f.selectAll()
+    QTest.keyClicks(f, "Statement for April")
+    win.edit._preview()
+    assert win.edit.canvas.preview and not win.doc.modified
+    QTest.keyClick(f, Qt.Key.Key_Return)
+    assert win.doc.modified and win.edit.canvas.active is None
+    win.edit.check_now()        # runs by itself a moment later
+    assert win.status.text() == "Page 1 checked: only that line changed."
+    assert win.save()
+    assert "Statement for April" in [ln.text for ln in Document.open(win.doc.path)
+                                     .page_text(0).lines]
+
+
+def test_escape_restores_and_undo_works(win):
+    click(win, "March")
+    QTest.keyClicks(win.edit.field, "X")
+    QTest.keyClick(win.edit.field, Qt.Key.Key_Escape)
+    assert not win.doc.modified and win.edit.canvas.active is None
+    click(win, "March")
+    QTest.keyClicks(win.edit.field, "X")
+    click(win, "98.10")     # clicking away keeps the edit
+    assert win.doc.modified and "98.10" in win.edit.field.text()
+    win.undo()
+    assert not win.doc.modified
+
+
+def test_impossible_edit_is_explained_and_kept_open(win):
+    click(win, "March")
+    win.edit.field.setText("Zażółć")
+    assert not win.edit.finish()
+    assert "ż" in win.edit.message.text() and win.edit.canvas.active
+    win.show_tab(2)
+    assert win.stack.currentWidget() is win.edit
+    win.edit.cancel()
+
+
+def test_words_can_flow_into_the_next_line(win, tmp_path):
+    path = tmp_path / "p.pdf"
+    path.write_bytes(paragraphs())
+    win.open(str(path))
+    click(win, "committee")
+    e = win.edit
+    e.field.setCursorPosition(4)
+    QTest.keyClicks(e.field, "finance ")
+    e._preview()
+    assert e.bar.flow.isVisible() and "wider" in e.message.text()
+    e.bar.flow.click()
+    e.check_now()
+    assert win.status.text() == "Page 1 checked: only that paragraph changed."
+    assert len(win.doc.undo_stack) == 1 and e.canvas.active is None
+
+
+def test_the_bar_is_large_enough_to_use(win):
+    """Qt calls a widget one pixel high visible, so look at the buttons themselves."""
+    e = win.edit
+    for text in ("March", "98.10"):
+        click(win, text)
+        QTest.qWait(30)
+        for b in (*e.bar.styles.values(), e.bar.done, e.bar.cancel):
+            assert b.visibleRegion().boundingRect().height() >= 24
+        e.field.setText("\U0001F600")
+        e._typed()
+        e._preview()
+        assert e.message.visibleRegion().boundingRect().height() == e.message.height() > 20
+        e.cancel()
+
+
+def faults(win) -> list:
+    """Labels, buttons and fields that leave the window, are cut off or lie over each other."""
+    bar, seen, out = win.edit.bar, [], []
+    for w in win.findChildren(QWidget):
+        if isinstance(w, (QLabel, QAbstractButton, QLineEdit)) and w.isVisible() \
+                and not w.visibleRegion().isEmpty() and w is not win.edit.field \
+                and not isinstance(w.parent(), QLineEdit):
+            seen.append((w, QRect(w.mapTo(win, QPoint(0, 0)), w.size()), bar.isAncestorOf(w)))
+    for w, box, _ in seen:
+        text = w.text()
+        room = True
+        if isinstance(w, QAbstractButton) and text:
+            room = w.width() >= w.minimumSizeHint().width() - 1
+        elif isinstance(w, QLabel) and not isinstance(w, Elided) and text:
+            room = w.heightForWidth(w.width()) <= w.height() + 1 if w.wordWrap() \
+                else w.sizeHint().width() <= w.width() + 1
+        if not room or not win.rect().contains(box):
+            out.append(("cut off", text, box.getRect()))
+    for (a, x, i), (b, y, k) in itertools.combinations(seen, 2):
+        both = x & y        # the bar floats over the page on purpose
+        if i == k and not a.isAncestorOf(b) and not b.isAncestorOf(a) and both.width() > 1 \
+                and both.height() > 1:
+            out.append(("overlap", a.text(), b.text()))
+    return out
+
+
+@pytest.mark.parametrize("size", [(1440, 900), (1000, 700), (760, 520)])
+def test_nothing_overlaps_or_is_cut_off(win, size):
+    def look(state):
+        assert wait(lambda: not faults(win), 40), (state, faults(win))
+
+    win.resize(*size)
+    look("open")
+    click(win, "March")
+    look("line")
+    win.edit.field.setText("\U0001F600")
+    win.edit._typed()
+    win.edit._preview()
+    look("refused")
+    win.edit.field.setText("Statement for April")
+    win.edit.finish()
+    win.edit.find_field.setText("cell")
+    assert wait(lambda: win.edit.at)
+    look("find")
+    win.edit.with_field.setText("box")
+    win.edit.replace_all()
+    look("replaced")
+    assert win.edit.find_message.height() < 60
+    win.show_tab(2)
+    look("metadata")
+    win.show_tab(3)
+    assert wait(lambda: win.check.result)
+    look("check")
+
+
+def test_the_same_lines_stay_in_view_when_the_window_changes(win):
+    c = win.edit.canvas
+    c.set_zoom(3)
+    c.go_to(1)
+    c.verticalScrollBar().setValue(c.verticalScrollBar().value() + 200)
+    before = c._anchor(0)
+    c.set_zoom(None)
+    c.set_zoom(3)
+    win.resize(900, 620)
+    win.resize(1300, 860)
+    QTest.qWait(30)
+    page, depth = c._anchor(0)
+    assert page == before[0] == 1 and c.current == 1
+
+
+def test_an_encrypted_file_shows_its_real_metadata(win, tmp_path):
+    path = tmp_path / "locked.pdf"
+    with pikepdf.open(io.BytesIO(standard())) as pdf:
+        pdf.docinfo["/Title"] = "Readable title"
+        pdf.save(path, encryption=pikepdf.Encryption(owner="o", user=""))
+    win.open(str(path))
+    win.show_tab(2)
+    assert field(win, "Title").text(1) == "Readable title"
+    assert "not changed" in win.edit.hint.text()
+
+
+def test_caret_follows_the_mouse(win):
+    line = click(win, "March")
+    c = win.edit.canvas
+    e = line.edges()
+    p = c.quad(0, line, e[5], e[5]).boundingRect().center()
+    assert c.position(0, line, QPointF(p)) == 5
+
+
+def field(win, name):
+    t = win.meta.table
+    return next(t.topLevelItem(g).child(i) for g in range(t.topLevelItemCount())
+                for i in range(t.topLevelItem(g).childCount())
+                if t.topLevelItem(g).child(i).text(0) == name)
+
+
+def wait(until, tries=150):
+    for _ in range(tries):
+        if until():
+            return True
+        QTest.qWait(20)
+    return False
+
+
+def rows(win):
+    t = win.check.changes
+    return [[t.topLevelItem(g).child(i).text(k) for k in range(3)]
+            for g in range(t.topLevelItemCount()) for i in range(t.topLevelItem(g).childCount())]
+
+
+def test_metadata_edit_import_and_check(win, tmp_path):
+    other = tmp_path / "b.pdf"
+    other.write_bytes(with_xmp(standard()))
+    win.show_tab(2)
+    m = win.meta
+    field(win, "Title").setText(1, "Typed title")
+    assert M.read(win.doc).info_text()["Title"] == "Typed title"
+    m.load_source(str(other))
+    assert m.currentIndex() == 1 and m.go.isEnabled()
+    m._pick(lambda i: i.differs)
+    m.run_import()
+    assert M.read(win.doc).info_text()["Department"] == "Sales"
+    win.show_tab(3)
+    assert wait(lambda: not win.check.timer.isActive())
+    assert win.check.summary.text().startswith("Only what you edited is different")
+    listed = {r[0].split(" (")[0]: r[1:] for r in rows(win)}
+    assert listed["Department"][1] == "Sales" and "Title" in listed
+
+
+def test_an_import_shows_what_each_field_will_hold(win, tmp_path):
+    other = tmp_path / "b.pdf"
+    other.write_bytes(with_xmp(standard()))
+    m = win.meta
+    win.show_tab(2)
+    m.load_source(str(other))
+    item = next(it for _, it in m._items() if it.text(0) == "Department")
+    item.setCheckState(0, Qt.CheckState.Checked)
+    assert item.text(2) == "Sales"
+    item.setCheckState(0, Qt.CheckState.Unchecked)
+    assert item.text(1) == "" and item.text(2) == "Not copied: Sales"
+
+
+def test_an_import_does_not_leave_the_old_keyword_list_behind(win, tmp_path):
+    for name, words, listed in (("mine", "old", "old"), ("other", "new, words", None)):
+        doc = Document(with_xmp(standard()))
+        M.change(doc, {"Keywords": words}, {"pdf:Keywords": words, "dc:subject": listed})
+        (tmp_path / f"{name}.pdf").write_bytes(doc.data)
+    win.open(str(tmp_path / "mine.pdf"))
+    win.show_tab(2)
+    assert field(win, "Keywords (list)").text(2) == "old"
+    win.meta.load_source(str(tmp_path / "other.pdf"))
+    win.meta.run_import()
+    now = M.read(win.doc)
+    assert now.info_text()["Keywords"] == "new, words"
+    assert "dc:subject" not in now.xmp.properties()
+
+
+def test_dates_are_read_the_way_people_write_them(win):
+    win.show_tab(2)
+    field(win, "Created").setText(1, "14 January 2025, 09:30 UTC")
+    assert M.read(win.doc).info_text()["CreationDate"].startswith("D:20250114093000")
+    assert field(win, "Created").text(1) == "14 January 2025, 09:30 UTC"
+    field(win, "Created").setText(1, "30 February 2025")
+    assert "no 30 February" in win.meta.message.text()
+    assert field(win, "Created").text(1) == "14 January 2025, 09:30 UTC"
+
+
+def test_a_template_is_shown_before_it_is_applied(win, tmp_path):
+    t = tmp_path / "Lift.json"
+    t.write_text(json.dumps({**M.export_template(M.read(Document(with_xmp(standard()))))}))
+    win.show_tab(2)
+    data = win.doc.data
+    win.meta.load_template(str(t))
+    assert win.meta.currentIndex() == 1 and win.doc.data == data and not win.doc.undo_stack
+    win.meta.run_import()
+    assert win.doc.modified
+    win.meta._fill_templates()
+    assert win.meta.template_menu.actions()[0].text() == "Lift"
+
+
+def test_check_lists_the_words_and_writes_a_report(win, tmp_path):
+    click(win, "March")
+    win.edit.field.setText("Statement for April (page one)")
+    win.edit.finish()
+    win.show_tab(3)
+    c = win.check
+    assert wait(lambda: c.result)
+    text = [r for r in rows(win) if r[0] == "Page 1"]
+    assert text and "March" in text[0][1] and "April" in text[0][2]
+    assert c.compare.focus_box and c.whole.isEnabled()
+    c.grab()
+    c.write_report(tmp_path / "r.html")
+    page = (tmp_path / "r.html").read_text(encoding="utf8")
+    assert "March" in page and "April" in page and "SHA-256" in page
+    c.compare_with(("other.pdf", with_xmp(standard())))
+    assert wait(lambda: c.result)
+    assert "differ" in c.summary.text() and any(r[0] == "Department" for r in rows(win))
+
+
+def test_check_and_undo_survive_saving(win):
+    click(win, "March")
+    win.edit.field.setText("Statement for April (page one)")
+    assert win.save() and not win.doc.modified and not win.save_btn.isEnabled()
+    win.show_tab(3)
+    assert wait(lambda: win.check.result) and rows(win)
+    win.undo()
+    assert win.doc.modified and win.save_btn.isEnabled()
+
+
+def test_find_and_replace(win):
+    e = win.edit
+    e.find_field.setText("cell")
+    assert e.count.text() == "Searching…" and wait(lambda: e.at)
+    assert e.count.text() == "1 of 2" and e.results.count() == 2
+    e.find_next()
+    assert e.count.text() == "2 of 2"
+    e.find_next()
+    e.with_field.setText("box")
+    e.replace_one()
+    assert "Left box" in [ln.text for ln in win.doc.page_text(0).lines] or any(
+        "Left box" in ln.text for ln in win.doc.page_text(0).lines)
+    assert e.count.text() == "1 of 1" and len(win.doc.undo_stack) == 1
+    e.replace_all()
+    assert e.find_message.text().startswith("Replaced 1 on 1 page")
+    assert e.changes.count() >= 1
+
+
+def test_words_over_two_lines_are_found_and_replaced(win, tmp_path):
+    path = tmp_path / "p.pdf"
+    path.write_bytes(paragraphs())
+    win.open(str(path))
+    e = win.edit
+    e.find_field.setText("review the budget")
+    assert wait(lambda: e.at) and e.at.next_line == 1 and len(e.canvas.hits[0][0].pieces) == 2
+    e.with_field.setText("see the plan")
+    e.replace_one()
+    assert "see the plan" in " ".join(ln.text for ln in win.doc.page_text(0).lines)
+
+
+def test_long_search_runs_in_slices(win, monkeypatch):
+    from samesamepdf.ui import edit_view
+    clock = iter(range(1000))
+    monkeypatch.setattr(edit_view, "perf_counter", lambda: next(clock) / 40)    # pages are slow
+    e = win.edit
+    e.find_field.setText("page")
+    e.find_wait.stop()
+    e._find_begin()
+    assert e.count.text() == "1 so far, searching…"
+    assert wait(lambda: not e.todo) and "of 2" in e.count.text()
+    e.find_field.clear()
+    assert not e.finder.isVisible() and not e.find_timer.isActive()
+
+
+def test_bad_file_is_reported(win, tmp_path):
+    bad = tmp_path / "bad.pdf"
+    bad.write_bytes(b"not a pdf")
+    name = win.doc.path
+    win.open(str(bad))
+    box = win.findChild(QMessageBox)
+    assert "could not be opened" in box.text() and win.doc.path == name
+    box.close()
+
+
+def test_a_file_that_fails_half_way_in_leaves_the_open_one(win, tmp_path, monkeypatch):
+    before, other = win.doc, tmp_path / "other.pdf"
+    other.write_bytes(before.base)
+    take = win.meta.set_document
+    monkeypatch.setattr(win.meta, "set_document",
+                        lambda d: take(d) if d is before else 1 / 0)
+    win.open(str(other))
+    assert win.doc is before and win.edit.doc is before and win.check.doc is before
+    assert not QApplication.overrideCursor()
+    box = win.findChild(QMessageBox)
+    assert "damaged in a way" in box.text() and box.textFormat() == Qt.TextFormat.PlainText
+    box.close()
+
+
+def test_emoji_and_pasted_lines_do_not_break_typing(win):
+    click(win, "March")
+    f = win.edit.field
+    f.setText("a\U0001F600b")
+    f.pick(2, 2)
+    assert f.caret() == 2 and f.cursorPosition() == 3 and win.edit._range() == (0, 3)
+    f.pick(1, 2)
+    assert f.selectedText() == "\U0001F600"
+    win.edit._typed()
+    win.edit._preview()
+    assert not win.edit.finish() and "\U0001F600" in win.edit.message.text()
+    win.edit.cancel()
+    click(win, "March")
+    f.selectAll()
+    QApplication.clipboard().setText("Statement\r\nfor May")
+    f.paste()
+    assert f.text() == "Statement for May"
+    win.edit.cancel()
+
+
+def test_text_that_leaves_the_page_is_not_kept(win):
+    click(win, "March")
+    e = win.edit
+    e.field.setText("March " * 40)
+    e._typed()
+    e._preview()
+    assert "cut off" in e.message.text() and not e.bar.done.isEnabled()
+    assert not e.finish() and not win.doc.modified and e.canvas.active
+    e.cancel()
+
+
+def test_keys_follow_the_look_of_the_page(win):
+    e, f = win.edit, win.edit.field
+    click(win, "March")
+    seen = [f.text()]
+    for _ in range(3):
+        QTest.keyClick(f, Qt.Key.Key_Tab)
+        assert f.selectedText() == f.text()
+        seen.append(f.text())
+    boxes = e.canvas._line_boxes(0)
+    order = [next(i for i, ln in enumerate(win.doc.page_text(0).lines) if ln.text == t)
+             for t in seen]
+    tops = [boxes[i][1] for i in order]
+    assert tops == sorted(tops) and len(set(order)) == 4
+    QTest.keyClick(f, Qt.Key.Key_Backtab)
+    assert f.text() == seen[2]
+    QTest.keyClick(f, Qt.Key.Key_Up)
+    assert boxes[e.canvas.active[1]][1] < boxes[order[2]][1]
+    QTest.keyClick(f, Qt.Key.Key_Escape)
+    QTest.keyClick(e.canvas, Qt.Key.Key_Return)     # back to where editing was
+    assert e.canvas.active
+
+
+def test_one_change_is_taken_back_from_the_list(win):
+    e = win.edit
+    for old, new in (("March", "April"), ("Left cell", "Left box")):
+        line = click(win, old)
+        e.field.setText(line.text.replace(old, new))
+        assert e.finish()
+    assert e.changes.count() == 2 and "April" in e.changes.item(0).text()
+    e.changes.setCurrentRow(0)
+    e._go_to_change()
+    assert e.canvas.flash
+    e.take_back()
+    text = " ".join(ln.text for ln in win.doc.page_text(0).lines)
+    assert "March" in text and "Left box" in text and e.changes.count() == 1
+    win.undo()
+    assert e.changes.count() == 2
+
+
+def test_an_unexpected_error_is_shown_and_written_down(win, tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, "excepthook", win.unexpected)
+    timer = QTimer(win, singleShot=True)
+    timer.timeout.connect(lambda: 1 / 0)
+    timer.start(0)
+    assert wait(lambda: "errors.txt" in win.status.text())
+    assert "ZeroDivisionError" in (tmp_path / "errors.txt").read_text(encoding="utf8")
+
+
+def test_a_page_without_a_size_does_not_stop_the_others(win, tmp_path):
+    path = tmp_path / "sizeless.pdf"
+    with pikepdf.open(io.BytesIO(standard())) as pdf:
+        pdf.pages[1].obj.CropBox = pikepdf.Array([400, 400, 600, 600])      # only a corner
+        pdf.save(path)
+    win.open(str(path))
+    assert wait(lambda: not win.edit.thumb_queue)
+    win.edit.canvas.go_to(1)
+    QTest.qWait(50)
+    win.edit.canvas.go_to(0)
+    line = click(win, "March")
+    win.edit.field.setText(line.text.replace("March", "April"))
+    assert win.edit.finish()
+    win.show_tab(3)
+    assert wait(lambda: win.check.result) and win.check.result.clean
+
+
+def test_an_unseen_space_at_the_end_does_not_get_in_the_way(win, tmp_path):
+    path = tmp_path / "word.pdf"
+    path.write_bytes(raw_pdf(b"BT /F1 12 Tf 40 200 Td (Built the main site ) Tj ET"))
+    win.open(str(path))
+    line = click(win, "main")
+    f, end = win.edit.field, len("Built the main site")
+    assert f.text() == "Built the main site "
+    for _ in range(3):
+        QTest.keyClick(f, Qt.Key.Key_End)
+        assert f.caret() == end
+    QTest.keyClick(f, Qt.Key.Key_Right)
+    QTest.keyClick(f, Qt.Key.Key_End)
+    assert f.caret() == end + 1
+    QTest.keyClick(f, Qt.Key.Key_Home)
+    QTest.keyClick(f, Qt.Key.Key_End, Qt.KeyboardModifier.ShiftModifier)
+    assert f.span() == (0, end) and f.caret() == end
+    c = win.edit.canvas
+    q = c.quad(0, line, line.x1 - 0.2, line.x1).boundingRect().center()
+    QTest.mouseClick(c.viewport(), Qt.MouseButton.LeftButton, pos=QPoint(int(q.x()), int(q.y())))
+    QTest.keyClicks(f, "s")
+    QTest.keyClick(f, Qt.Key.Key_End)
+    QTest.keyClicks(f, " ")
+    QTest.keyClick(f, Qt.Key.Key_End)       # a space just typed counts, unlike the one of the file
+    QTest.keyClicks(f, "x")
+    assert f.text() == "Built the main sites x "
+    for _ in range(2):
+        QTest.keyClick(f, Qt.Key.Key_Backspace)
+    assert f.text() == "Built the main sites " and win.edit.finish()
+    assert win.doc.page_text(0).lines[0].text.strip() == "Built the main sites"
+
+
+def test_the_page_stays_put_while_editing_and_saving(win):
+    c = win.edit.canvas
+
+    def where():
+        QTest.qWait(30)
+        return c.mapTo(win, QPoint(0, 0)), c.size()
+    before = where()
+    click(win, "March")
+    assert where() == before
+    QTest.keyClicks(win.edit.field, "x")
+    assert where() == before
+    assert win.edit.finish() and where() == before
+    assert win.save() and where() == before
+
+
+def test_the_date_set_by_saving_is_shown(win):
+    line = click(win, "March")
+    win.edit.field.setText(line.text.replace("March", "April"))
+    assert win.edit.finish()
+    win.show_tab(2)
+    before = field(win, "Modified").text(1)
+    assert win.save()
+    shown = field(win, "Modified").text(1)
+    with pikepdf.open(win.doc.path) as pdf:
+        saved = str(pdf.docinfo["/ModDate"])
+    assert shown != before and saved[2:6] in shown and saved[10:12] + ":" + saved[12:14] in shown
+    win.undo()
+    assert field(win, "Modified").text(1) == before
+
+
+@pytest.mark.parametrize("room", [(0, 0, 1536, 816), (0, 0, 1366, 728), (0, 0, 1280, 672),
+                                  (0, 0, 1024, 560), (1920, 40, 2560, 1400), (0, 0, 853, 432)])
+def test_the_window_opens_inside_the_screen(room):
+    from samesamepdf.ui.app import TITLE_BAR, first_place
+    room = QRect(*room)
+    place = first_place(room)
+    assert room.contains(place) and place.top() - room.top() >= TITLE_BAR
+    assert place.width() >= min(1320, room.width() - 24)
+
+
+def test_the_window_opens_as_it_was_left(app, tmp_path):
+    from samesamepdf.ui.app import Window
+    store = QSettings(str(tmp_path / "w.ini"), QSettings.Format.IniFormat)
+    first = Window(store)
+    assert first.screen().availableGeometry().contains(first.geometry())
+    first.show()
+    first.resize(780, 540)
+    first.close()
+    store.sync()
+    again = Window(QSettings(str(tmp_path / "w.ini"), QSettings.Format.IniFormat))
+    assert (again.width(), again.height()) == (780, 540)
+    again.close()
+
+
+def modified_in_check(win) -> list:
+    win.show_tab(3)
+    assert wait(lambda: win.check.result)
+    return [f for f in win.check.fields if f[0] == "Modified"]
+
+
+def test_check_shows_the_date_that_was_saved(win):
+    line = click(win, "March")
+    win.edit.field.setText(line.text.replace("March", "April"))
+    assert win.edit.finish() and modified_in_check(win)
+    QTest.qWait(1100)
+    assert win.save() and wait(lambda: win.check.result)     # while the check is on screen
+    saved = win.doc.path.read_bytes()
+    assert win.check.after == saved
+    win.show_tab(1)
+    QTest.qWait(1100)
+    assert modified_in_check(win) and win.check.after == saved
+    win.undo()
+    win.redo()
+    assert win.doc.result() == saved
+
+
+def test_check_leaves_the_date_alone_if_saving_does(win):
+    line = click(win, "March")
+    win.edit.field.setText(line.text.replace("March", "April"))
+    assert win.edit.finish() and modified_in_check(win)
+    win.touch.setChecked(False)
+    try:
+        assert wait(lambda: win.check.result) and not modified_in_check(win)
+        assert win.save() and win.check.after == win.doc.path.read_bytes()
+    finally:
+        win.touch.setChecked(True)
+
+
+def test_the_app_starts_with_its_slow_parts_side_by_side(tmp_path):
+    """In a process of its own: the real entry point opens a window and closes again."""
+    code = ("import sys, runpy; from PySide6.QtCore import QSettings as S, QTimer\n"
+            "import PySide6.QtWidgets as W\n"
+            f"S.setPath(S.Format.IniFormat, S.Scope.UserScope, {str(tmp_path)!r})\n"
+            "run = W.QApplication.exec\n"
+            "def quit(*_):\n"
+            "    QTimer.singleShot(300, W.QApplication.closeAllWindows); return run()\n"
+            "W.QApplication.exec = quit; sys.argv = ['samesamepdf']\n"
+            "runpy.run_module('samesamepdf', run_name='__main__')")
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=240,
+                          env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)})
+    assert done.returncode == 0, done.stderr
+
+
+def test_changes_are_listed_in_the_order_of_the_page(win):
+    e = win.edit
+    for old, new in (("Left cell", "Left box"), ("March", "April")):    # the lower line first
+        line = click(win, old)
+        e.field.setText(line.text.replace(old, new))
+        assert e.finish()
+    said = [e.changes.item(i).text() for i in range(e.changes.count())]
+    assert "April" in said[0] and "box" in said[1]
+
+
+def test_an_edit_with_letters_in_the_wrong_place_is_taken_back(win, monkeypatch):
+    from samesamepdf.ui import edit_view
+    line = click(win, "March")
+    win.edit.field.setText("Statement for April")
+    assert win.edit.finish()
+    calls = iter([line.chars[:1], []])          # wrong now, right before the edit
+    monkeypatch.setattr(edit_view, "misplaced", lambda *a: next(calls))
+    win.edit.check_now()
+    assert not win.doc.modified and not win.doc.redo_stack
+    assert "taken back" in win.status.text()
+
+
+def test_the_original_shows_while_a_key_is_held(win):
+    click(win, "March")
+    win.edit.field.setText("Statement for April")
+    win.edit.finish()
+    c = win.edit.canvas
+    now = c.grab().toImage()
+    QTest.keyPress(c, Qt.Key.Key_F8)
+    assert c.showing_old and c.grab().toImage() != now
+    QTest.keyRelease(c, Qt.Key.Key_F8)
+    assert not c.showing_old and c.grab().toImage() == now
+
+
+def test_go_to_page_and_open_at_the_top(win):
+    e = win.edit
+    e.page_box.setText("2")
+    e._go_to_page()
+    assert e.canvas.current == 1
+    win.open(str(win.doc.path))
+    assert e.canvas.verticalScrollBar().value() == 0 and e.page_box.text() == "1"
+
+
+def test_save_is_offered_only_when_there_is_something_to_save(win):
+    assert not win.save_btn.isEnabled() and win.save_more.isEnabled()
+    click(win, "March")
+    QTest.keyClicks(win.edit.field, "X")
+    assert win.save_btn.isEnabled()
+
+
+def test_program_starts_as_a_script_and_as_a_module(monkeypatch):
+    """The packaged app runs __main__.py as a plain script, where relative imports fail."""
+    import runpy
+
+    from samesamepdf.ui import app
+    started = []
+    monkeypatch.setattr(app, "main", lambda: started.append(1) or 0)
+    script = Path(app.__file__).parents[1] / "__main__.py"
+    for start in (lambda: runpy.run_path(str(script), run_name="__main__"),
+                  lambda: runpy.run_module("samesamepdf", run_name="__main__")):
+        with pytest.raises(SystemExit) as done:
+            start()
+        assert done.value.code == 0
+    assert len(started) == 2
+
+
+def long_file(tmp_path, pages=4):
+    data = Document(paragraphs()).data
+    pdf = pikepdf.open(io.BytesIO(data))
+    for _ in range(pages - 1):
+        pdf.pages.append(pdf.pages[0])
+    pdf.save(tmp_path / "long.pdf")
+    return str(tmp_path / "long.pdf")
+
+
+def test_keys_scroll_the_page(win, tmp_path):
+    win.resize(900, 600)
+    win.open(long_file(tmp_path, 12))
+    c = win.edit.canvas
+    bar = c.verticalScrollBar()
+    assert c.hasFocus()
+    step = c.viewport().height() - 48
+    for key, mod, at in ((Qt.Key.Key_PageDown, 0, step), (Qt.Key.Key_Space, 0, 2 * step),
+                         (Qt.Key.Key_Space, 1, step), (Qt.Key.Key_PageUp, 0, 0),
+                         (Qt.Key.Key_End, 0, None), (Qt.Key.Key_Home, 0, 0)):
+        QTest.keyClick(c, key, Qt.KeyboardModifier.ShiftModifier if mod
+                       else Qt.KeyboardModifier.NoModifier)
+        assert bar.value() == (bar.maximum() if at is None else min(at, bar.maximum())), key
+
+
+def test_search_works_without_the_mouse(win, tmp_path):
+    win.open(long_file(tmp_path))
+    e = win.edit
+    e.focus_find()
+    QTest.keyClicks(e.find_field, "butter")
+    e.find_wait.stop()
+    e._find_begin()
+    while e.todo:
+        e._find_slice()
+    assert e.count.text() == "1 of 4"
+    QTest.keyClick(e.find_field, Qt.Key.Key_Return)
+    assert e.count.text() == "2 of 4"
+    QTest.keyClick(e.find_field, Qt.Key.Key_Return, Qt.KeyboardModifier.ShiftModifier)
+    assert e.count.text() == "1 of 4"
+    QTest.keyClick(e.find_field, Qt.Key.Key_Escape)
+    assert e.canvas.hasFocus() and e.canvas.active is None
+    QTest.keyClick(e.canvas, Qt.Key.Key_Return)
+    assert e.field.selectedText() == "butter"
+
+
+def test_saving_says_why_it_waits(win):
+    click(win, "March")
+    e = win.edit
+    e.field.setText("Invoice 漢")
+    e._typed()
+    e._preview()
+    assert not win.save() and "Not saved" in win.status.text() and win.level == "warn"
+    assert e.canvas.active and e.canvas.draft
+    QTest.keyClick(e.field, Qt.Key.Key_Escape)
+    assert not win.save_btn.isEnabled()
+
+
+def test_the_page_keeps_its_font_while_a_letter_is_missing(win):
+    line = click(win, "March")
+    e, c = win.edit, win.edit.canvas
+    e.field.setText(line.text.replace("March", "M漢rch"))
+    e._typed()
+    e._preview()
+    assert c.draft[1] == {"漢"} and c.preview
+    assert len(c.edges()) == len(e.field.text()) + 1
+    assert c.drawn() is None            # it must not stand in for the saved page
+    win.grab()
+    e.field.setText(line.text.replace("March", "April"))
+    e._typed()
+    e._preview()
+    assert not c.draft and c.preview and e.bar.done.isEnabled()
+
+
+def test_the_bar_does_not_hide_the_line_or_move(win, tmp_path):
+    win.open(long_file(tmp_path))
+    e, c = win.edit, win.edit.canvas
+    win.resize(1000, 700)
+    for text in ("The committee", "Eggs"):
+        at = c.verticalScrollBar().value()
+        click(win, text)
+        assert c.verticalScrollBar().value() == at      # a click does not make the page jump
+        QTest.qWait(10)
+        place = e.bar.geometry()
+        assert not place.intersects(c.area().toRect())
+        QTest.keyClicks(e.field, "some more")
+        e._preview()
+        assert (e.bar.x(), e.bar.width()) == (place.x(), place.width())
+        e.cancel()
+
+
+def test_zooming_keeps_the_line_in_view(win):
+    line = click(win, "March")
+    c = win.edit.canvas
+    for zoom in (3.0, 5.0, 0.8, 2.5):
+        c.set_zoom(zoom)
+        assert QRect(0, 0, c.viewport().width(), c.viewport().height()).contains(
+            c._caret_line().p1().toPoint()), zoom
+    assert c.line().text == line.text
+
+
+def test_a_form_box_is_explained(win, tmp_path):
+    pdf = pikepdf.open(io.BytesIO(raw_pdf(b"BT /F1 12 Tf 40 250 Td (Name) Tj ET")))
+    box = pdf.make_indirect(pikepdf.Dictionary(
+        Type=pikepdf.Name.Annot, Subtype=pikepdf.Name.Widget, FT=pikepdf.Name.Tx,
+        T=pikepdf.String("name"), Rect=[100, 240, 300, 262]))
+    pdf.pages[0].obj.Annots = pikepdf.Array([box])
+    pdf.save(tmp_path / "form.pdf")
+    win.open(str(tmp_path / "form.pdf"))
+    c = win.edit.canvas
+    o = c.origin(0)
+    spot = QPoint(int(o.x() + 200 * c.scale), int(o.y() + 50 * c.scale))
+    QTest.mouseClick(c.viewport(), Qt.MouseButton.LeftButton, pos=spot)
+    assert "form box" in win.status.text() and win.level == "hint"
+
+
+def test_check_lists_styles_and_shows_the_right_place(win, tmp_path):
+    win.open(long_file(tmp_path, 1))
+    e = win.edit
+    line = click(win, "Bread")
+    e.field.pick(0, 5)
+    e.style_text("bold")
+    e.finish()
+    click(win, "Milk")
+    e.field.setText("Milk and eggs")
+    e._typed()
+    e.finish()
+    win.show_tab(3)
+    for _ in range(200):
+        QTest.qWait(10)
+        if win.check.result:
+            break
+    tree = win.check.changes
+    groups = {tree.topLevelItem(i).text(0): tree.topLevelItem(i)
+              for i in range(tree.topLevelItemCount())}
+    assert {"Text", "Bold and italic"} <= set(groups)
+    tree.setCurrentItem(groups["Text"].child(0))
+    milk = next(ln for ln in win.doc.page_text(0).lines if "Milk" in ln.text)
+    assert win.check.compare.focus_box == pytest.approx(milk.bbox)
+    tree.setCurrentItem(groups["Bold and italic"].child(0))
+    assert win.check.compare.focus_box[1] == pytest.approx(line.bbox[1], abs=1)
+
+
+def test_hundreds_of_changes_are_listed_a_few_at_a_time(win, tmp_path):
+    """Laying out a long list in one go would hold up the window."""
+    lines = b"".join(b"BT /F1 3 Tf %d %.1f Td (Total %d kg) Tj ET " % (
+        10 + 78 * (i % 5), 290 - 4.4 * (i // 5), i) for i in range(320))
+    path = tmp_path / "long.pdf"
+    path.write_bytes(raw_pdf(lines))
+    win.open(str(path))
+    e = win.edit
+    e.find_field.setText("kg")
+    e.with_field.setText("lb")
+    e.replace_all()
+    assert e.changes.count() == 320
+    assert not e.changes.visualItemRect(e.changes.item(319)).isValid()
+    assert "kg became lb" in e.changes.item(0).text()
+    assert wait(lambda: e.changes.visualItemRect(e.changes.item(319)).isValid())
+    click(win, "Total 319 ")
+    e.field.setText("Total 319 oz")
+    e._typed()
+    e.finish()
+    assert wait(lambda: e.changes.verticalScrollBar().value() > 0)     # the newest is in view
+    win.show_tab(3)
+    assert wait(lambda: win.check.result)
+    assert len(rows(win)) >= 64 and rows(win)[0][2].startswith("Total 0 lb")
+
+
+def test_the_window_works_while_replace_all_waits(win, monkeypatch):
+    """A page can take seconds, and Qt's progress box alone would sit still for all of them."""
+    ticks = []
+    timer = QTimer(interval=0, timeout=lambda: ticks.append(1))
+
+    def slow(query, new, case, progress, pages, helpers, *_):
+        timer.start()
+        for _ in range(20):
+            progress(0, 5)
+        timer.stop()
+        return 0, []
+    monkeypatch.setattr(win.doc, "replace_all", slow)
+    win.edit.find_field.setText("Milk")
+    win.edit.replace_all()
+    assert len(ticks) >= 15
+
+
+def test_an_overlap_is_said_before_and_after(win, tmp_path):
+    path = tmp_path / "row.pdf"
+    path.write_bytes(raw_pdf(b"BT /F1 12 Tf 40 250 Td (Rent) Tj 100 0 Td (98.10) Tj ET"))
+    win.open(str(path))
+    click(win, "Rent")
+    e = win.edit
+    e.field.setText("Rent and heat and water and light")
+    e._typed()
+    e._preview()
+    assert "runs into “98.10”" in e.message.text()
+    e.finish()
+    e.check_now()
+    assert "runs into “98.10”" in win.status.text() and win.level == "warn"
+
+
+def test_help_is_one_click_away(win, monkeypatch):
+    from samesamepdf.ui import help as page
+    win.help_btn.click()
+    box = win.findChild(page.Help)
+    assert box.isVisible() and box.pages.currentIndex() == 0
+    win.show_help(1)
+    assert len(win.findChildren(page.Help)) == 1 and box.pages.currentIndex() == 1
+    said = {w.text() for w in box.pages.currentWidget().findChildren(QLabel)}
+    assert {"Ctrl+G", "Hold F8", "Move extra words down"} <= said
+    box.tabs.button(2).click()
+    said = " ".join(w.text() for w in box.pages.currentWidget().findChildren(QLabel))
+    assert "Akhil Dara" in said and "Version 1" in said and "without any warranty" in said
+    # Nothing is opened before somebody asks for it, and then only the project's own pages.
+    opened = []
+    monkeypatch.setattr(page.QDesktopServices, "openUrl", lambda u: opened.append(u.toString()))
+    for b in box.findChildren(type(box.close_btn)):
+        if b is not box.close_btn:
+            b.click()
+    assert len(opened) == 5 and all(u.startswith((page.HOME, page.SUPPORT)) for u in opened)
+    box.close()
+
+
+def test_help_before_a_file_is_open(app, tmp_path):
+    w = Window(QSettings(str(tmp_path / "s.ini"), QSettings.Format.IniFormat))
+    w.show()
+    w.activateWindow()
+    assert QTest.qWaitForWindowActive(w)
+    QTest.keyClick(w, Qt.Key.Key_F1)
+    box = next(b for b in w.findChildren(QWidget) if b.windowTitle() == "Help")
+    assert w.help_btn.isVisible() and box.isVisible()
+    box.close()
+    w.close()
+
+
+def test_metadata_that_cannot_be_read_is_not_called_empty(win, tmp_path):
+    from test_real_cases import FONT, PAGE, TEXT, handmade, stream
+    path = tmp_path / "broken.pdf"
+    path.write_bytes(handmade(b"<</Type/Catalog/Pages 2 0 R/Metadata 6 0 R>>",
+                              b"<</Type/Pages/Count 1/Kids[3 0 R]>>", PAGE, TEXT, FONT,
+                              stream(b"<x:xmpmeta><dc:title>No prefix</dc:title></x:xmpmeta>",
+                                     b"/Type/Metadata/Subtype/XML")))
+    win.open(str(path))
+    win.show_tab(2)
+    assert "not readable" in win.meta.message.text()
+    t = win.meta.table
+    title = next(t.topLevelItem(0).child(i) for i in range(t.topLevelItem(0).childCount())
+                 if t.topLevelItem(0).child(i).text(0) == "Title")
+    from samesamepdf.ui.metadata_view import ROLE
+    assert title.data(1, ROLE + 1) is None and title.data(2, ROLE + 1) == "Not readable"
+    before = win.doc.data
+    title.setText(1, "New title")
+    from samesamepdf import metadata as M
+    assert M.read(win.doc).info_text()["Title"] == "New title" and win.doc.data != before
+
+
+# -- files that mean harm
+
+def with_info(tmp_path, name="odd.pdf", **info):
+    pdf = pikepdf.open(io.BytesIO(standard()))
+    for k, v in info.items():
+        pdf.docinfo[f"/{k}"] = v
+    pdf.save(tmp_path / name)
+    return tmp_path / name
+
+
+def test_text_of_a_file_is_never_taken_for_html(win, tmp_path):
+    from samesamepdf.ui.widgets import tip
+    evil = '<img src="file://host/share/x.png">Title & more'
+    assert "<img" not in tip(evil) and "&lt;img" in tip(evil) and "&amp; more" in tip(evil)
+    assert tip("Plain text") == "Plain text" and tip("") == "" and tip(None) == ""
+    assert len(tip("word " * 5000)) < 2000
+    win.open(str(with_info(tmp_path, Title=evil)))
+    win.show_tab(2)
+    t = win.meta.table
+    tips = [t.topLevelItem(g).child(i).toolTip(c) for g in range(t.topLevelItemCount())
+            for i in range(t.topLevelItem(g).childCount()) for c in range(3)]
+    assert any("&lt;img" in s for s in tips) and not any("<img" in s for s in tips)
+
+
+def test_exported_values_are_not_formulas(win, tmp_path):
+    import csv
+    win.open(str(with_info(tmp_path, Title='=HYPERLINK("http://x")', Subject="-1+1", Author="Ann")))
+    win.meta.export_to(str(tmp_path / "m.csv"))
+    rows = list(csv.reader((tmp_path / "m.csv").open(encoding="utf-8-sig", newline="")))
+    cells = [c for r in rows for c in r]
+    assert "'=HYPERLINK(\"http://x\")" in cells and "'-1+1" in cells and "Ann" in cells
+
+
+def test_a_value_too_long_for_its_cell_is_left_alone(win, tmp_path):
+    win.open(str(with_info(tmp_path, Title="long " * 9000)))
+    win.show_tab(2)
+    m = win.meta
+    it = next(m.table.topLevelItem(0).child(i) for i in range(9)
+              if m.table.topLevelItem(0).child(i).text(0) == "Title")
+    assert len(it.text(1)) < 21_000
+    m._edit_value(it, m.rows[it.data(0, Qt.ItemDataRole.UserRole)])
+    assert "too long to edit" in m.message.text() and not win.doc.modified
+    assert m.table.state() != m.table.State.EditingState
+
+
+def test_thumbnails_are_drawn_where_somebody_looks(win, tmp_path):
+    from samesamepdf.ui.edit_view import THUMBS_NEAR
+    pdf = pikepdf.new()
+    for _ in range(400):
+        pdf.add_blank_page(page_size=(200, 200))
+    pdf.save(tmp_path / "many.pdf")
+    win.open(str(tmp_path / "many.pdf"))
+    e = win.edit
+
+    def rest():
+        while e.thumb_timer.isActive():
+            e._next_thumb()
+    rest()
+    assert len(e.thumbs_drawn) <= THUMBS_NEAR + 1 + 30 and 399 not in e.thumbs_drawn
+    e.canvas.go_to(399)
+    e.thumb_timer.start()
+    rest()
+    assert 399 in e.thumbs_drawn and len(e.thumbs_drawn) + len(e.thumb_queue) == 400
+
+
+def test_a_poster_is_shown_at_its_size(win):
+    from samesamepdf import render
+    from samesamepdf.ui.canvas import to_pixmap
+    pdf = pikepdf.new()
+    pdf.add_blank_page(page_size=(14_400, 14_400))
+    buf = io.BytesIO()
+    pdf.save(buf)
+    pic = to_pixmap(render.open_pdf(buf.getvalue())[0], 2.0, 1.0)
+    assert pic.width() * pic.height() <= render.MOST_PIXELS * 1.01
+    assert abs(pic.deviceIndependentSize().width() - 28_800) < 10
+
+
+def other_file(win, tmp_path, data: bytes):
+    c = win.check
+    win.show_tab(3)
+    c.compare_with(("other.pdf", data))
+    while c.timer.isActive():
+        c._advance()
+    return c
+
+
+def test_files_that_cannot_be_compared_are_not_called_the_same(win, tmp_path):
+    pdf = pikepdf.open(io.BytesIO(win.doc.base))
+    pdf.add_blank_page()
+    buf = io.BytesIO()
+    pdf.save(buf)
+    c = other_file(win, tmp_path, buf.getvalue())
+    assert "Not compared" in c.values[0].text() and "Not compared" in c.values[1].text()
+    assert "pages were not compared" in c.summary.text() and "same" not in c.summary.text()
+
+
+def test_unreadable_metadata_counts_as_a_difference(win, tmp_path):
+    path = tmp_path / "x.pdf"
+    path.write_bytes(with_xmp(standard()))
+    win.open(str(path))
+    data = path.read_bytes()
+    broken = data.replace(b"</rdf:RDF>", b"</rdf:XXX>")
+    assert broken != data
+    c = other_file(win, tmp_path, broken)
+    assert "not readable" in c.summary.text() and "the same" not in c.summary.text()
+
+
+def test_no_edit_is_saved_before_it_was_checked(win, monkeypatch):
+    from samesamepdf.ui import edit_view
+    before = Path(win.doc.path).read_bytes()
+    first = itertools.count()
+    monkeypatch.setattr(edit_view, "misplaced", lambda page, lines, boxes:
+                        lines[0].chars[:1] if next(first) == 0 else [])
+    click(win, "March")
+    win.edit.field.setText("Statement for April (page one)")
+    win.edit._typed()
+    win.edit._preview()
+    assert not win.save()
+    assert "taken back" in win.status.text() and Path(win.doc.path).read_bytes() == before
+
+
+def test_an_edit_on_shared_content_is_checked_on_every_page(win, tmp_path):
+    pdf = pikepdf.open(io.BytesIO(standard()))
+    pdf.pages[1].obj.Contents = pdf.pages[0].obj.Contents
+    pdf.save(tmp_path / "shared.pdf")
+    win.open(str(tmp_path / "shared.pdf"))
+    click(win, "March")
+    win.edit.field.setText("Statement for April (page one)")
+    win.edit.finish()
+    assert list(win.edit.unchecked[-1]) == [1]
+    win.edit.check_now()
+    assert "also" in win.status.text() or "changes there too" in win.status.text()
+
+
+def test_replacing_text_in_a_signed_file_asks_first(win, tmp_path, monkeypatch):
+    from samesamepdf.ui import widgets
+    pdf = pikepdf.open(io.BytesIO(standard()))
+    sig = pikepdf.Dictionary(Type=pikepdf.Name.Sig, Name="Ann", ByteRange=[0, 1, 2, 3])
+    pdf.Root.AcroForm = pikepdf.Dictionary(Fields=[pdf.make_indirect(
+        pikepdf.Dictionary(FT=pikepdf.Name.Sig, T="S", V=sig))])
+    pdf.save(tmp_path / "signed.pdf")
+    win.open(str(tmp_path / "signed.pdf"))
+    assert "does not verify" in win.edit.banner.text()
+    asked = []
+    monkeypatch.setattr(widgets.QMessageBox, "warning", lambda *a: asked.append(a))
+    e = win.edit
+    e.find_field.setText("page")
+    e._find_now()
+    e.with_field.setText("sheet")
+    e.replace_all()
+    e.find_next()
+    e.replace_one()
+    assert len(asked) == 2 and not win.doc.modified
+
+
+def test_replacing_a_header_that_every_page_draws(win, tmp_path):
+    path = tmp_path / "letter.pdf"
+    path.write_bytes(letterhead())
+    win.open(str(path))
+    e = win.edit
+    e.find_field.setText("report")
+    assert wait(lambda: not e.looking and "of 4" in e.count.text())
+    e.with_field.setText("reports")
+    e.replace_all()
+    assert "Replaced 4 on 4 pages." in e.find_message.text()
+    assert {win.doc.page_text(p).lines[0].text for p in range(4)} == {"Draft reports"}
+    win.show_tab(3)
+    assert wait(lambda: win.check.result)
+    assert win.check.summary.text().startswith("Only what you edited is different")
+
+
+def test_one_replacement_in_a_shared_header_is_done_for_all_pages(win, tmp_path):
+    path = tmp_path / "letter.pdf"
+    path.write_bytes(letterhead())
+    win.open(str(path))
+    e = win.edit
+    e.find_field.setText("Draft")
+    e.with_field.setText("Final")
+    assert wait(lambda: not e.looking and "of 4" in e.count.text())
+    e.replace_one()
+    assert wait(lambda: not e.looking) and e.count.text() == "No matches"
+    e.replace_one()
+    assert win.doc.page_text(3).lines[0].text == "Final report"
+
+
+def test_a_page_that_reads_differently_elsewhere_is_found(win, tmp_path):
+    path = tmp_path / "read.pdf"
+    path.write_bytes(raw_pdf(b"BT /F1 12 Tf 40 250 Td (Signed by ) Tj /Span <</ActualText (X)>> "
+                             b"BDC (Alice) Tj EMC ( Smith) Tj ET"))
+    win.open(str(path))
+    win.edit.find_field.setText("Alice Smith")
+    assert wait(lambda: not win.edit.looking and win.edit.hits)
+
+
+def test_a_report_does_not_claim_what_was_not_compared(win, tmp_path):
+    win.show_tab(3)
+    c = win.check
+    c.compare_with(("three.pdf", letterhead(3)))
+    assert wait(lambda: c.result) and not c.result.compared
+    c.write_report(tmp_path / "r.html")
+    page = (tmp_path / "r.html").read_text(encoding="utf8")
+    assert "All text reads the same" not in page and "Not compared." in page
+
+
+def test_every_kind_of_edit_says_that_shared_text_changed_elsewhere(win, tmp_path):
+    path = tmp_path / "letter.pdf"
+    path.write_bytes(letterhead(4, contents=True))
+    win.open(str(path))
+    e = win.edit
+    say = "drawn on page 2, 3, 4"
+    e.select(0, 1)
+    e.field.setText("Body of the page")
+    e.finish()
+    assert wait(lambda: say in win.status.text())
+    win.undo()
+    e.find_field.setText("Body")
+    e.with_field.setText("Text")
+    assert wait(lambda: not e.looking and e.at)
+    e.replace_one()
+    assert wait(lambda: say in win.status.text())
+    assert wait(lambda: not e.thumb_queue) and {0, 1, 2, 3} <= e.thumbed | set(e.doc.state.touched)
+
+
+def test_replace_all_says_where_an_added_letter_comes_from(win, tmp_path):
+    if not ARIAL.exists():
+        pytest.skip("needs Arial")
+    path = tmp_path / "a.pdf"
+    path.write_bytes(arial_pdf("Total for the year", "word"))
+    win.open(str(path))
+    e = win.edit
+    e.find_field.setText("Total")
+    e.with_field.setText("Quiz")
+    QTest.qWait(300)
+    e.replace_all()
+    said = e.find_message.text()
+    assert said.startswith("Replaced 1 on 1 page. Added “Q”") and said.endswith("version of the font.")
+
+
+def test_check_names_the_other_pages_that_draw_the_same_text(win, tmp_path):
+    path = tmp_path / "shared.pdf"
+    path.write_bytes(letterhead(3))
+    win.open(str(path))
+    win.doc.edit_text(0, 0, "Final report")
+    win.edit.reload()
+    win.show_tab(3)
+    assert wait(lambda: win.check.summary.text().startswith("Only what you edited"))
+    assert "Pages 2, 3 use the same text" in win.check.summary.text()
+
+
+def test_replace_all_leaves_a_line_that_other_pages_share_in_part(win, tmp_path):
+    path = tmp_path / "invoices.pdf"
+    path.write_bytes(invoices())
+    win.open(str(path))
+    e = win.edit
+    e.find_field.setText("Invoice 2024")
+    e.with_field.setText("Bill 2025")
+    assert wait(lambda: not e.looking and e.hits)
+    e.replace_all()
+    said = e.find_message.text()
+    assert said.startswith("Nothing was replaced. 3 lines could not be changed")
+    assert "also used on page 2" in said and not win.doc.modified
+
+
+def test_search_says_which_pages_it_could_not_read(win, monkeypatch):
+    monkeypatch.setattr(Document, "not_read", lambda self: [0, 3])
+    e = win.edit
+    e.find_field.setText("nothing like this")
+    assert wait(lambda: "The text of pages 1, 4 cannot be read" in e.find_message.text())

@@ -1,0 +1,234 @@
+import io
+import json
+from pathlib import Path
+
+import pikepdf
+import pytest
+from conftest import XMP, embedded, standard, with_xmp
+
+from samesamepdf import cli
+from samesamepdf import metadata as M
+from samesamepdf.document import Document
+from samesamepdf.rawpdf import DamagedPdf, RawFile
+from samesamepdf.verify import compare
+
+
+def test_information_that_is_really_another_part_of_the_file_is_left_alone(tmp_path):
+    """The trailer of this file names the page tree as its document information."""
+    with pikepdf.open(io.BytesIO(standard())) as pdf:
+        tree = pdf.Root.Pages.objgen[0]
+        old = pdf.trailer.Info.objgen[0] if "/Info" in pdf.trailer else None
+    data = standard()
+    data = data.replace(b"/Info %d 0 R" % old, b"/Info %d 0 R" % tree) if old else \
+        data.replace(b"/Root", b"/Info %d 0 R /Root" % tree)
+    doc = Document(data)
+    assert M.read(doc).info == {} == M.read_pdf(data).info
+    M.change(doc, {"Title": "Yearly report"}, {}, "title")
+    doc.save(tmp_path / "out.pdf")
+    with pikepdf.open(tmp_path / "out.pdf") as pdf:
+        assert str(pdf.docinfo["/Title"]) == "Yearly report" and len(pdf.pages) == doc.page_count
+        assert "/Title" not in pdf.Root.Pages
+
+
+def test_a_save_that_does_not_read_back_is_refused(monkeypatch):
+    doc = Document(standard())
+    M.change(doc, {"Title": "x"}, {}, "title")
+    monkeypatch.setattr("samesamepdf.document.pikepdf.open",
+                        lambda *a, **k: (_ for _ in ()).throw(pikepdf.PdfError("no pages")))
+    with pytest.raises(DamagedPdf, match="nothing was written"):
+        doc.output()
+
+
+@pytest.fixture
+def doc():
+    return Document(with_xmp(standard()))
+
+
+def row(doc, key):
+    return next(r for r in M.rows(M.read(doc)) if r.key == key)
+
+
+def reopen(doc, **kw):
+    return M.read_pdf(doc.output(**kw))
+
+
+def test_reads_both_stores(doc):
+    t = row(doc, "Title")
+    assert (t.info, t.xmp, t.conflict) == ("Sample", "Old title", True)
+    assert row(doc, "Author").xmp == "Ann; Bo"
+    assert not row(doc, "ModDate").conflict
+    assert row(doc, "Department").info == "Sales"
+    assert row(doc, "acme:Ref").xmp == "R-7"
+
+
+@pytest.mark.parametrize("value", ["Plain", "Brackets (a) \\ b", "Żółć हिन्दी 😀", ""])
+def test_values_round_trip(doc, value):
+    M.set_field(doc, row(doc, "Title"), value)
+    for mode in ("same", "append"):
+        m = reopen(doc, mode=mode)
+        assert m.info_text()["Title"] == value
+        assert m.xmp.properties()["dc:title"].text == value
+
+
+def test_editing_one_field_leaves_the_rest_alone(doc):
+    M.change(doc, {"Title": "New"}, {"dc:title": "New"})
+    out = doc.output(touch_date=False)
+    rep = compare(doc.base, out, {})
+    assert rep.clean and not rep.text_changes and not rep.objects_added
+    assert len(rep.objects_changed) == 2 and rep.same_keys and rep.same_order
+    packet = M.read_pdf(out).xmp_raw
+    assert len(packet) == len(XMP)      # padding absorbs the difference
+    assert packet.replace(b"New", b"Old title").replace(b" ", b"") == XMP.replace(b" ", b"")
+
+
+def test_nothing_is_stamped_on_the_file(doc):
+    M.change(doc, {"Title": "New"})
+    m = reopen(doc, touch_date=False)
+    assert set(m.info_text()) == {"Title", "Author", "Department", "ModDate"}
+    assert m.info_text()["ModDate"] == "D:20200102030405+05'30'"
+
+
+def test_modified_date_policy(doc):
+    M.change(doc, {"Title": "New"})
+    m = reopen(doc)
+    assert m.info_text()["ModDate"] > "D:2026"
+    assert not next(r for r in M.rows(m) if r.key == "ModDate").conflict
+    M.set_field(doc, row(doc, "ModDate"), "2021-05-06T07:08:09+05:30")
+    m = reopen(doc)     # a date the user chose is kept
+    assert m.info_text()["ModDate"] == "D:20210506070809+05'30'"
+    with pytest.raises(M.MetadataError):
+        M.set_field(doc, row(doc, "ModDate"), "yesterday")
+
+
+def test_sync(doc):
+    assert M.sync(doc, "xmp")
+    assert row(doc, "Title").info == "Old title" and not row(doc, "Author").conflict
+    assert not M.sync(doc, "xmp")
+
+
+def test_remove_and_add(doc):
+    M.change(doc, {"Department": None, "Cost centre": "42"}, {"acme:Ref": None, "dc:rights": "Me"})
+    m = reopen(doc)
+    assert "Department" not in m.info and m.info_text()["Cost centre"] == "42"
+    p = m.xmp.properties()
+    assert "acme:Ref" not in p and p["dc:rights"].kind == "Alt"
+    with pytest.raises(M.MetadataError):
+        M.change(doc, {}, {"nope:Thing": "x"})
+
+
+def test_import_everything_copies_values_exactly(doc):
+    target = Document(standard())
+    source = M.read(doc)
+    plan = M.import_plan(M.read(target), source)
+    M.import_fields(target, source, [i.row.key for i in plan if i.differs])
+    m = reopen(target)
+    assert m.info == source.info
+    assert m.xmp.properties().keys() == source.xmp.properties().keys()
+    assert {k: p.text for k, p in m.xmp.properties().items()} == \
+        {k: p.text for k, p in source.xmp.properties().items()}
+    rep = compare(target.base, target.output(), {})
+    assert rep.clean and not rep.text_changes
+
+
+def test_import_suggestion_skips_identity_and_claims():
+    with pikepdf.open(io.BytesIO(with_xmp(standard()))) as pdf:
+        pdf.Root.Metadata.write(XMP.replace(b"<acme:Ref>R-7</acme:Ref>", b"""
+<m:DocumentID xmlns:m="http://ns.adobe.com/xap/1.0/mm/">uuid:1</m:DocumentID>
+<pdfaid:part xmlns:pdfaid="http://www.aiim.org/pdfa/ns/id/">2</pdfaid:part>"""))
+        buf = io.BytesIO()
+        pdf.save(buf, fix_metadata_version=False)
+    plan = M.import_plan(M.read_pdf(standard()), M.read_pdf(buf.getvalue()))
+    default = {i.row.key: i.default for i in plan}
+    assert default["Title"] or default["Author"]
+    assert not default["xmpMM:DocumentID"] and not default["pdfaid:part"]
+
+
+def test_file_without_any_metadata():
+    with pikepdf.open(io.BytesIO(standard())) as pdf:
+        del pdf.trailer["/Info"]
+        buf = io.BytesIO()
+        pdf.save(buf, fix_metadata_version=False)
+    d = Document(buf.getvalue())
+    M.set_field(d, row(d, "Title"), "First")
+    assert reopen(d).info_text() == {"Title": "First"}
+    M.change(d, {}, {"dc:subject": "a; b"})
+    for mode in ("same", "append"):
+        assert reopen(d, mode=mode).xmp.properties()["dc:subject"].text == "a; b"
+
+
+def test_unreadable_xmp_is_not_destroyed():
+    with pikepdf.open(io.BytesIO(with_xmp(standard()))) as pdf:
+        pdf.Root.Metadata.write(b"<x:xmpmeta>broken")
+        buf = io.BytesIO()
+        pdf.save(buf, fix_metadata_version=False)
+    d = Document(buf.getvalue())
+    with pytest.raises(M.MetadataError):
+        M.change(d, {}, {"dc:title": "x"})
+    M.change(d, {"Title": "still works"})
+    assert reopen(d).xmp_raw == b"<x:xmpmeta>broken"
+
+
+def test_xmp_does_not_expand_entities():
+    evil = b'<!DOCTYPE a [<!ENTITY e SYSTEM "file:///C:/Windows/win.ini">]>'
+    body = XMP.replace(b"R-7", b"&e;").replace(b"<x:xmpmeta", evil + b"<x:xmpmeta", 1)
+    try:
+        text = M.Xmp(body).properties().get("acme:Ref")
+    except M.MetadataError:
+        return
+    assert "fonts" not in (text.text if text else "")
+
+
+def test_scrub(doc):
+    M.change(doc, {"Title": "Secret name"})
+    data, rep = M.scrub(doc.output("append"))
+    assert rep.removed and not rep.remaining
+    assert b"Secret name" not in data and b"Old title" not in data and b"Sales" not in data
+    assert len(RawFile(data).sections) == 1
+    r = compare(doc.base, data, {})
+    assert r.outside == 0 and not r.text_changes
+
+
+def test_strip_jpeg_keeps_colour_and_pixels():
+    seg = lambda m, d: bytes([0xFF, m]) + (len(d) + 2).to_bytes(2, "big") + d  # noqa: E731
+    keep = seg(0xE0, b"JFIF"), seg(0xE2, b"ICC"), seg(0xEE, b"Adobe"), seg(0xDB, b"q")
+    tail = seg(0xDA, b"s") + b"pixels\xff\xd9"
+    dirty = b"\xff\xd8" + keep[0] + seg(0xE1, b"Exif GPS") + keep[1] + seg(0xFE, b"note") \
+        + keep[2] + keep[3] + tail
+    clean = b"\xff\xd8" + b"".join(keep) + tail
+    assert M.strip_jpeg(dirty) == (clean, True)
+    # A filler byte before the marker, and a second picture with camera data after the first.
+    odd = dirty.replace(b"\xff\xe1", b"\xff\xff\xe1")
+    assert M.strip_jpeg(odd + b"\xff\xd8" + seg(0xE1, b"Exif GPS")) == (clean, True)
+    # Several rounds of pixels, with camera data between them.
+    rounds = clean[:-2] + seg(0xE1, b"Exif GPS") + seg(0xC4, b"t") + tail
+    assert M.strip_jpeg(rounds) == (clean[:-2] + seg(0xC4, b"t") + tail, True)
+    assert not M.strip_jpeg(b"\xff\xd8" + seg(0xE1, b"Exif GPS") + b"junk")[1]
+
+
+def test_command_line(tmp_path, capsys):
+    a, b, t = tmp_path / "a.pdf", tmp_path / "b.pdf", tmp_path / "t.json"
+    a.write_bytes(standard())
+    b.write_bytes(with_xmp(embedded()))
+    before = a.read_bytes()
+    assert cli.main(["import", str(a), "--from", str(b), "--all", "--dry-run"]) == 0
+    assert "Department" in capsys.readouterr().out and a.read_bytes() == before
+    assert cli.main(["import", str(a), "--from", str(b), "--all"]) == 0
+    assert M.read_pdf(a.read_bytes()).info_text()["Department"] == "Sales"
+    t.write_text(json.dumps({"info": {"Title": "{filename}, {page_count} pages"}}))
+    assert cli.main(["apply", str(t), str(a), str(b), "--out-dir", str(tmp_path / "o")]) == 0
+    assert M.read_pdf((tmp_path / "o/a.pdf").read_bytes()).info_text()["Title"] == "a, 2 pages"
+    assert cli.main(["replace", "March", "April", str(a), "-o", str(tmp_path / "c.pdf")]) == 0
+    assert "only the edited lines changed" in capsys.readouterr().out
+    assert cli.main(["apply", str(t), str(tmp_path / "?.pdf"), "--dry-run"]) == 0
+    printed = capsys.readouterr().out
+    assert "a.pdf" in printed and "b.pdf" in printed
+    t.write_text("[1]")
+    assert cli.main(["apply", str(t), str(a)]) == 1
+
+
+def test_scrub_warns_about_names_and_not_about_the_language():
+    sample = Path(__file__).parent.parent / "samples/annual-review-2025.pdf"
+    out, report = M.scrub(sample.read_bytes())
+    assert [r for r in report.remaining if "Annual Review 2025" in r]       # the first heading
+    assert not [r for r in report.remaining if "“en”" in r]
+    assert not M.read_pdf(out).xmp_raw

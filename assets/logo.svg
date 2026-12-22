@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="SameSamePDF">
+  <rect width="512" height="512" rx="116" fill="#0B6655"/>
+  <path d="M112 112a32 32 0 0 1 32-32h144a10 10 0 0 1 10 10v68a34 34 0 0 0 34 34h58a10 10 0 0 1 10 10v198a32 32 0 0 1-32 32H144a32 32 0 0 1-32-32z" fill="#fff"/>
+  <path d="M314 88.500a6 6 0 0 1 10.200-4.200l72.500 81.500a6 6 0 0 1-4.500 10.200h-60.200a18 18 0 0 1-18-18z" fill="#fff"/>
+  <rect x="152" y="224" width="172" height="52" rx="26" fill="#0B6655"/>
+  <rect x="152" y="300" width="172" height="52" rx="26" fill="#FFD23F"/>
+  <rect x="340" y="292" width="12" height="68" rx="6" fill="#0A3B32"/>
+</svg>

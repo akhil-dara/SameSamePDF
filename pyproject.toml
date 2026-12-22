@@ -1,0 +1,59 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "samesamepdf"
+dynamic = ["version"]
+description = "Edit the text and metadata of a PDF and keep everything else the same"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "AGPL-3.0-only"
+license-files = ["LICENSE"]
+authors = [{name = "Akhil Dara"}]
+keywords = ["pdf", "pdf-editor", "pdf-metadata", "xmp", "text-editing"]
+dependencies = [
+  "pikepdf>=10.18,<11",
+  "pypdfium2>=5,<6",
+  "fonttools>=4.60,<5",
+  "lxml>=5",
+  "numpy>=2",
+  "PySide6-Essentials>=6.8,<7",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "pytest-xdist>=3", "ruff>=0.8", "reportlab>=4",
+       "pdfminer.six", "pypdf>=5"]
+
+[project.urls]
+Homepage = "https://github.com/akhil-dara/SameSamePDF"
+Issues = "https://github.com/akhil-dara/SameSamePDF/issues"
+
+[project.scripts]
+samesamepdf-cli = "samesamepdf.cli:main"
+
+[project.gui-scripts]
+samesamepdf = "samesamepdf.start:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.dynamic]
+version = {attr = "samesamepdf.__version__"}
+
+[tool.setuptools.package-data]
+"samesamepdf" = ["typefaces/*", "typefaces/*/*"]
+"samesamepdf.ui" = ["assets/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-n auto --maxprocesses 6"
+faulthandler_timeout = 120  # a test that hangs shows where
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+ignore = ["B023", "B905", "E501"]

@@ -1,0 +1,83 @@
+name: Release
+
+# A version tag (v1.0.0) builds the zip and the installer and attaches them to a draft release,
+# to be reviewed and published by hand. "Run workflow" builds the same files without a release.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    uses: ./.github/workflows/ci.yml
+
+  # The test tools never get into the job that makes the files people install.
+  windows:
+    needs: test
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.14"
+
+      # The tag must match the version, and CHANGELOG.md must have a section for it.
+      - name: Version and release notes
+        run: python tools/release_notes.py release-notes.md
+
+      # Exact versions, each with its checksum. tools/lock_release.py writes the list.
+      - run: "pip install --only-binary :all: --require-hashes -r tools/release-requirements.txt"
+      - run: pip install --no-deps --no-build-isolation .
+
+      - name: Inno Setup
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup --version=6.7.1 -y --no-progress
+          }
+
+      - name: Build the zip, the installer and the checksums
+        run: python tools/build_windows.py
+
+      - name: Install, start and remove
+        run: |
+          $dir = "$env:RUNNER_TEMP\installed"
+          $setup = (Get-ChildItem dist\*-setup.exe).FullName
+          $quiet = "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"
+          $p = Start-Process $setup -Wait -PassThru -ArgumentList ($quiet + "/CURRENTUSER", "/DIR=$dir")
+          if ($p.ExitCode) { throw "The installer failed: $($p.ExitCode)" }
+          python tools/window_title.py "$dir\SameSamePDF.exe" SameSamePDF
+          if ($LASTEXITCODE) { throw "The installed app did not open its window" }
+          $p = Start-Process "$dir\unins000.exe" -Wait -PassThru -ArgumentList $quiet
+          if ($p.ExitCode) { throw "Removing it failed: $($p.ExitCode)" }
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: SameSamePDF-windows
+          path: |
+            dist/*.zip
+            dist/*.exe
+            dist/SHA256SUMS.txt
+            release-notes.md
+
+  release:
+    needs: windows
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: SameSamePDF-windows
+      - run: >
+          gh release create "$TAG" dist/* --draft --verify-tag
+          --title "SameSamePDF ${TAG#v}" --notes-file release-notes.md
+        env:
+          TAG: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
