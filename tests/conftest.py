@@ -29,7 +29,7 @@ XMP = b"""<?xpacket begin="\xef\xbb\xbf" id="W5M0MpCehiHzreSzNTczkc9d"?>
 
 def standard() -> bytes:
     buf = io.BytesIO()
-    c = canvas.Canvas(buf, pagesize=(400, 400))
+    c = canvas.Canvas(buf, pagesize=(400, 400), invariant=1)    # always the same date
     c.setTitle("Sample")
     c.setAuthor("Ann")
     c.setFont("Helvetica", 14)
@@ -205,7 +205,7 @@ def arial_pdf(text: str, style: str, letters: str | None = None,
 def embedded() -> bytes:
     pdfmetrics.registerFont(TTFont("Arial", str(ARIAL)))
     buf = io.BytesIO()
-    c = canvas.Canvas(buf, pagesize=(400, 200))
+    c = canvas.Canvas(buf, pagesize=(400, 200), invariant=1)
     c.setFont("Arial", 13)
     c.drawString(40, 150, "Embedded sample 2024")
     c.save()

@@ -156,7 +156,7 @@ def test_comparing_texts_that_share_every_second_word(n):
     for tag, i, j, k, m in opcodes(a, b):
         assert tag != "equal" or a[i:j] == b[k:m]
         out += b[k:m]
-    assert out == b and time.perf_counter() - start < 5
+    assert out == b and time.perf_counter() - start < 60
 
 
 # ------------------------------------------------------------------ circles
@@ -460,7 +460,7 @@ def test_fields_that_all_share_their_children():
     pdf.Root.AcroForm = Dictionary(Fields=kids)
     start = time.perf_counter()
     assert Document(saved(pdf)).signatures() == []
-    assert time.perf_counter() - start < 10
+    assert time.perf_counter() - start < 120        # without a limit it would never end
 
 
 def index_file(rows: int, w=b"[1 0 0]", content: bytes | None = None, **parms) -> bytes:

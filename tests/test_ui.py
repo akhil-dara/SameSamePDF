@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import traceback
 from pathlib import Path
 
@@ -165,7 +166,7 @@ def faults(win) -> list:
 @pytest.mark.parametrize("size", [(1440, 900), (1000, 700), (760, 520)])
 def test_nothing_overlaps_or_is_cut_off(win, size):
     def look(state):
-        assert wait(lambda: not faults(win), 40), (state, faults(win))
+        assert wait(lambda: not faults(win)), (state, faults(win))
 
     win.resize(*size)
     look("open")
@@ -232,12 +233,14 @@ def field(win, name):
                 if t.topLevelItem(g).child(i).text(0) == name)
 
 
-def wait(until, tries=150):
-    for _ in range(tries):
-        if until():
-            return True
+def wait(until, seconds=60):
+    """Goes on as soon as it is true. The limit only has to be enough for a slow computer."""
+    end = time.monotonic() + seconds
+    while not until():
+        if time.monotonic() > end:
+            return False
         QTest.qWait(20)
-    return False
+    return True
 
 
 def rows(win):

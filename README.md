@@ -199,7 +199,8 @@ Built with [pikepdf](https://github.com/pikepdf/pikepdf), [pypdfium2](https://gi
 
 Apart from your edits, a saved file can differ from the original in these ways:
 
-- The modified date, if the file has one. You can turn this off in the Save menu.
+- The modified date, if the file has one. Set your own date under Metadata and it is kept, or turn the
+  update off in the Save menu.
 - The second half of the file's `/ID`, which the PDF standard reserves for telling versions apart.
 - The lengths and positions that point at the changed parts.
 - Fast web view data goes out of date in files that have it. PDF readers then ignore it.
