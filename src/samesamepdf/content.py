@@ -97,8 +97,14 @@ class ShowOp:
     fill: bytes | None = b"0 g"     # operators for its colour; None if they cannot be used here
     mode: bytes = b"0"      # whether letters are filled, outlined or invisible
     order: int = 0          # when the page draws it
+    alpha: float = 1        # opacity of its letters
     outline: float = 0      # width of the line around the letters, in page units
     loose: bool = False     # its letters are placed one by one, not by the widths in the file
+
+    @property
+    def unseen(self) -> bool:
+        """Whether it shows nothing. Such text only serves to be selected and read by programs."""
+        return self.mode == b"3" or self.mode in (b"0", b"4") and not self.alpha
 
     def advance(self, code: bytes) -> float:
         """Pen movement for one character, in page units."""
@@ -230,8 +236,13 @@ class PageText:
     # Parts of the content that draw shapes, as (stream, start, end, matrix), and what the
     # module follow found in them once something was edited.
     drawings: list = field(default_factory=list)
+    curves: list = field(default_factory=list)      # the same for those without a straight line
     shapes: list | None = None
     areas: list | None = None
+    # Found by the module drawn: letters that are shapes under invisible text, and the numbers of
+    # lines that have nothing but a picture under it.
+    drawn: dict | None = None
+    pictured: frozenset | None = None
     problem: str = ""           # why there are no lines, if that is not how the page is
     source: object = None       # the open file it was read from, which has to stay open
 
@@ -253,6 +264,7 @@ class _State:
     fill_res: object = None     # resources that a name in it belongs to
     mode: bytes = b"0"
     width: float = 1            # of lines, and of the outline of letters
+    alpha: float = 1            # opacity of what is filled
 
 
 # Drawing operators that say nothing about text. Skipping them in one go keeps pages with
@@ -392,6 +404,8 @@ class Interpreter:
                     self._width(data, pos, end)
                     if data.find(b"re", pos, end) >= 0 or data.find(b"l", pos, end) >= 0:
                         self.result.drawings.append((sid, pos, end, self.state.ctm))
+                    elif data.find(b"c", pos, end) >= 0:
+                        self.result.curves.append((sid, pos, end, self.state.ctm))
                     pos = end
                 if m := _FRAME.match(data, pos):
                     pos = m.end()
@@ -568,6 +582,8 @@ class Interpreter:
             gs = res.get("/ExtGState", {}).get(data[args[-1][1]:args[-1][2]].decode("latin-1"))
             if gs is not None and "/LW" in gs:
                 st.width = float(gs.LW)
+            if gs is not None and "/ca" in gs:
+                st.alpha = float(gs.ca)
             if gs is not None and "/Font" in gs:
                 st.font = self.fonts.get(gs.Font[0])
                 st.size = float(gs.Font[1])
@@ -634,7 +650,8 @@ class Interpreter:
                     st.rise, m, unit * flip, math.atan2(dy, dx), -ox * dy + oy * dx,
                     self.continues, False, any(m[0] for m in self.marks), depth > 0,
                     self.marks[-1][1] if self.marks else None, st.tf, res, st.clip,
-                    st.fill if st.fill_res is None or st.fill_res is res else None, st.mode)
+                    st.fill if st.fill_res is None or st.fill_res is res else None, st.mode,
+                    alpha=st.alpha)
         self.shown += 1
         op.order = self.shown
         if st.mode in (b"1", b"2", b"5", b"6"):
@@ -699,7 +716,7 @@ def _find_copies(ops: list, apart: set) -> set:
     apart: ids of characters to leave alone.
     """
     seen, below = {}, set()
-    for op in sorted(ops, key=lambda op: (op.mode != b"3", op.order), reverse=True):
+    for op in sorted(ops, key=lambda op: (not op.unseen, op.order), reverse=True):
         em, y = op.em, op.base
         if em <= 0 or op.font.vertical:
             continue

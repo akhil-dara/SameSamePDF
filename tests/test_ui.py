@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QWidget,
 )
+from test_drawn_letters import scanned
 from test_partly_shared import invoices
 from test_shared import letterhead
 
@@ -1233,3 +1234,51 @@ def test_search_says_which_pages_it_could_not_read(win, monkeypatch):
     e = win.edit
     e.find_field.setText("nothing like this")
     assert wait(lambda: "The text of pages 1, 4 cannot be read" in e.find_message.text())
+
+
+def show(win, tmp_path, data):
+    path = tmp_path / "b.pdf"
+    path.write_bytes(data)
+    win.open(str(path))
+    QTest.qWait(30)
+    return win.edit
+
+
+def press_at(win, line):
+    """Click the middle of a line, whether or not it can be edited."""
+    c = win.edit.canvas
+    q = c.quad(0, line, line.x0, line.x1).boundingRect().center().toPoint()
+    QTest.mouseMove(c.viewport(), q)
+    QTest.mouseClick(c.viewport(), Qt.MouseButton.LeftButton, pos=q)
+
+
+def test_a_scan_says_what_can_be_done_with_it(win, tmp_path):
+    e = show(win, tmp_path, scanned())
+    assert "probably scans" in e.hint.text() and "Metadata" in e.hint.text()
+    press_at(win, win.doc.page_text(0).lines[0])
+    assert e.canvas.active is None and e.canvas.hover is None
+    assert "picture of text" in win.status.text()
+    for key in (Qt.Key.Key_Return, Qt.Key.Key_X):       # to begin with the keyboard, to type
+        e.status.emit("", "muted")
+        e.canvas.setFocus()
+        QTest.keyClick(e.canvas, key)
+        assert e.canvas.active is None and "picture of text" in win.status.text()
+    e.find_field.setText("March")
+    e._find_now()
+    assert e.count.text() == "1 of 1"                   # it can still be searched
+
+
+def test_real_text_on_a_scan_can_be_edited(win, tmp_path):
+    with pikepdf.open(io.BytesIO(scanned())) as pdf:
+        page, out = pdf.pages[0], io.BytesIO()
+        page.Resources.Font.F9 = pdf.make_indirect(pikepdf.Dictionary(
+            Type=pikepdf.Name.Font, Subtype=pikepdf.Name.Type1, BaseFont=pikepdf.Name.Helvetica))
+        page.contents_add(b"BT 0 Tr /F9 12 Tf 1 0 0 1 60 60 Tm (Received) Tj ET")
+        pdf.save(out)
+    e = show(win, tmp_path, out.getvalue())
+    assert "Click any text" in e.hint.text()
+    e.canvas.setFocus()
+    QTest.keyClick(e.canvas, Qt.Key.Key_Return)
+    assert e.field.text() == "Received"
+    QTest.keyClick(e.field, Qt.Key.Key_Tab)             # there is nothing else to go to
+    assert e.field.text() == "Received"

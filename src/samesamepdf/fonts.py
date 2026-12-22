@@ -19,6 +19,7 @@ from fontTools.cffLib import CFFFontSet
 from fontTools.encodings.MacRoman import MacRoman
 from fontTools.encodings.StandardEncoding import StandardEncoding
 from fontTools.misc.psCharStrings import T2WidthExtractor
+from fontTools.pens.basePen import BasePen
 from fontTools.pens.recordingPen import DecomposingRecordingPen
 from fontTools.ttLib import TTFont, newTable
 from fontTools.ttLib.tables._g_l_y_f import Glyph
@@ -631,6 +632,31 @@ class Font:
         return 0
 
     @cached_property
+    def _drawings(self):
+        """The outlines of an embedded TrueType program, or None if they are not to be trusted."""
+        kind, prog = self.program
+        try:
+            if kind == "ttf" and self.sound and _tame(prog):
+                return prog.getGlyphSet()
+        except Exception:
+            pass
+        return None
+
+    def drawing(self, code: bytes) -> list | None:
+        """[[(path operator, points), ...], ...] of a letter at size 1, if the program tells."""
+        glyphs, prog = self._drawings, self.program[1]
+        if glyphs is None:
+            return None
+        pen = _Contours(glyphs)
+        try:
+            scale = 1 / prog["head"].unitsPerEm
+            glyphs[prog.getGlyphName(self.gid(code))].draw(pen)
+        except Exception:       # a font program can be damaged in any number of ways
+            return None
+        return [[(op, [(x * scale, y * scale) for x, y in points]) for op, points in contour]
+                for contour in pen.contours if len(contour) > 1]
+
+    @cached_property
     def _cmaps(self) -> dict | None:
         """{(platform, encoding): {code: glyph name}}, or None if the program has none to read."""
         _, prog = self.program
@@ -902,6 +928,23 @@ def _tame(font) -> bool:
     except DamagedPdf:
         return False
     return True
+
+
+class _Contours(BasePen):
+    """Collects an outline as the path operators of a page would draw it."""
+
+    def __init__(self, glyphs):
+        super().__init__(glyphs)
+        self.contours: list = []
+
+    def _moveTo(self, p):
+        self.contours.append([(b"m", [p])])
+
+    def _lineTo(self, p):
+        self.contours[-1].append((b"l", [p]))
+
+    def _curveToOne(self, a, b, c):
+        self.contours[-1].append((b"c", [a, b, c]))
 
 
 class Type1:

@@ -157,7 +157,7 @@ class Canvas(QAbstractScrollArea):
     typedNowhere = Signal()                 # letters typed while no line is selected
     placed = Signal()                       # the edited line moved on screen
     emptyPressed = Signal()
-    boxPressed = Signal(str)                # a form box or a stamp, which cannot be edited
+    boxPressed = Signal(str)                # a form box, a stamp or a scan, which cannot be edited
     pageChanged = Signal(int)
     zoomChanged = Signal(float)
 
@@ -381,11 +381,12 @@ class Canvas(QAbstractScrollArea):
     def below(self, page: int, index: int, step: int) -> int | None:
         """The line under (step 1) or over (-1) a line, staying in its column."""
         lines, boxes = self.doc.page_text(page).lines, self._line_boxes(page)
+        skip = self.doc.pictured(page)
         x0, y0, x1, y1 = boxes[index]
         best = None
         for i, (a, b, c, d) in enumerate(boxes):
             away = ((b + d) - (y0 + y1)) / 2 * step
-            if i == index or not lines[i].text.strip() or away <= min(y1 - y0, d - b) / 2:
+            if i == index or i in skip or not lines[i].text.strip() or away <= min(y1 - y0, d - b) / 2:
                 continue
             cost = away + 4 * max(a - x1, x0 - c, 0)
             if best is None or cost < best[0]:
@@ -395,8 +396,8 @@ class Canvas(QAbstractScrollArea):
     def in_rows(self, page: int) -> list[int]:
         """The lines of a page row by row, each from left to right, like the cells of a table."""
         lines, boxes = self.doc.page_text(page).lines, self._line_boxes(page)
-        rows: list = []
-        for i in sorted((i for i in range(len(lines)) if lines[i].text.strip()),
+        rows, skip = [], self.doc.pictured(page)
+        for i in sorted((i for i in range(len(lines)) if lines[i].text.strip() and i not in skip),
                         key=lambda i: boxes[i][1] + boxes[i][3]):
             _, y0, _, y1 = boxes[i]
             if rows and (y0 + y1) / 2 < rows[-1][0] + (y1 - y0) / 2:
@@ -405,8 +406,8 @@ class Canvas(QAbstractScrollArea):
                 rows.append(((y0 + y1) / 2, [i]))
         return [i for _, r in rows for i in sorted(r, key=lambda i: boxes[i][0])]
 
-    def hit(self, pos: QPointF):
-        """(page, line) under a viewport position."""
+    def hit(self, pos: QPointF, pictured=False):
+        """(page, line) under a viewport position. pictured: look for lines of a scan instead."""
         if not self.view:
             return None
         for page in self._visible():
@@ -414,9 +415,9 @@ class Canvas(QAbstractScrollArea):
             x, y = (pos.x() - o.x()) / self.scale, (pos.y() - o.y()) / self.scale
             if not (0 <= x <= self.sizes[page][0] and 0 <= y <= self.sizes[page][1]):
                 continue
-            best = None
+            best, scan = None, self.doc.pictured(page)
             for i, (x0, y0, x1, y1) in enumerate(self._line_boxes(page)):
-                if x0 - 3 <= x <= x1 + 3 and y0 - 1 <= y <= y1 + 1:
+                if (i in scan) is pictured and x0 - 3 <= x <= x1 + 3 and y0 - 1 <= y <= y1 + 1:
                     size = (x1 - x0) * (y1 - y0)
                     if best is None or size < best[0]:
                         best = size, i
@@ -425,7 +426,7 @@ class Canvas(QAbstractScrollArea):
         return None
 
     def _other(self, pos: QPointF) -> str:
-        """The kind of form box or stamp at a viewport position, or an empty string."""
+        """What cannot be edited at a viewport position: a form box, a stamp, a scan or nothing."""
         for page in self._visible():
             if page not in self.others:
                 self.others[page] = self.doc.on_top(page)
@@ -435,7 +436,7 @@ class Canvas(QAbstractScrollArea):
                 x0, y0, x1, y1 = render.to_device(self.page(page), area, 8)
                 if x0 <= x <= x1 and y0 <= y <= y1:
                     return kind
-        return ""
+        return "scan" if self.hit(pos, pictured=True) else ""
 
     def _along(self, page: int, line, pos: QPointF) -> float:
         """How far along the line a viewport position is."""

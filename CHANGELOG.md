@@ -2,6 +2,13 @@
 
 Each release's notes are its section below, word for word.
 
+## Unreleased
+
+- Bold text that a program made up from the regular font can be edited. Chromium up to version 124 and other programs
+  draw such letters as shapes with invisible text on top, so an edit used to change the text and not the page.
+- Invisible text on scanned pages is no longer edited without a visible effect. The app says why instead.
+- The Check screen says so when edited text is hidden or covered and the page looks the same as before.
+
 ## 1.0.0
 
 First public release.

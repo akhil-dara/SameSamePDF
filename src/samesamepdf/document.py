@@ -17,7 +17,7 @@ from pathlib import Path
 import pikepdf
 import pypdfium2 as pdfium
 
-from . import edit, flow, rawpdf, render
+from . import drawn, edit, flow, rawpdf, render
 from .content import Interpreter, PageText
 from .edit import EditError
 from .fonts import FontCache, find_installed
@@ -1200,6 +1200,10 @@ class Document:
     @property
     def revisions(self) -> int:
         return self.raw.data.count(b"%%EOF") if self.raw else 1
+
+    def pictured(self, page: int) -> frozenset:
+        """Numbers of the lines of a page that are a picture with invisible text on it."""
+        return drawn.pictured(self, self.page_text(page))
 
     def on_top(self, page: int) -> list[tuple[str, tuple]]:
         """(kind, area) of what lies on the page without being part of it: form boxes, stamps."""

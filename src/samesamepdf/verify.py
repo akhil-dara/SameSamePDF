@@ -512,6 +512,9 @@ def compare_steps(before: bytes, after: bytes, touched: dict, dpi: int = 110, ow
             report.pages.append(PageCheck(
                 i, outside, inside, text_changes(render.text(a), render.text(b)),
                 rough=used_scale(a, b, scale, MOST_PIECES) < ROUGH * scale))
+            if touched.get(i) and not inside and not outside and _reworded(report.pages[-1].text):
+                report.unsure.append(f"The text on page {i + 1} changed, but the page looks the "
+                                     "same. The text that was edited is hidden or covered there.")
             if boxes:
                 bad = misplaced(b, now.of(i), boxes)
                 # Where the two never agreed, not even on the original, there is no telling.
@@ -545,6 +548,11 @@ def compare_steps(before: bytes, after: bytes, touched: dict, dpi: int = 110, ow
     else:
         report.problems += new_problems(before, after)
     yield report
+
+
+def _reworded(changes: list) -> bool:
+    """Whether more than spaces changed."""
+    return any("".join(old.split()) != "".join(new.split()) for old, new in changes)
 
 
 def new_problems(before: bytes, after: bytes) -> list[str]:

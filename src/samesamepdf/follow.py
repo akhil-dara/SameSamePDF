@@ -34,6 +34,7 @@ class Moved:
     places: dict = field(default_factory=dict)  # character -> (start, end, distance moved up)
     gone: dict = field(default_factory=dict)    # character -> (start, end) of what replaced it
     grew: list = field(default_factory=list)    # (character before, after, start, end, text)
+    fresh: list = field(default_factory=list)   # (new letter, start, end of what it replaced)
 
 
 @dataclass(eq=False)

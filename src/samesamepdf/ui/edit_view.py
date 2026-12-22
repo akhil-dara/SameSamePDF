@@ -60,7 +60,9 @@ THUMBS_NEAR = 30        # pages on both sides of what is in view that get their 
 BOXES = {"form": "This is a form box. This version cannot fill in forms yet, only change the text "
                  "printed on the page.",
          "note": "This is a stamp or a comment on top of the page. This version cannot change "
-                 "those yet, only the text of the page."}
+                 "those yet, only the text of the page.",
+         "scan": "This is a picture of text, as on a scanned page. This version can search it, but "
+                 "not change it."}
 ROLE = Qt.ItemDataRole.UserRole
 MOST_ROWS = 200
 ALONE = 8               # pages that are replaced sooner than helpers could be asked
@@ -209,7 +211,8 @@ class EditView(QWidget):
         c.menuRequested.connect(self._menu)
         c.startRequested.connect(self._start)
         c.typedNowhere.connect(lambda: self.status.emit(
-            "No line is selected. Click a line, or press Enter to go to one.", "hint"))
+            "No line is selected. Click a line, or press Enter to go to one."
+            if self.canvas.in_rows(self.canvas.current) else self._nothing_here(), "hint"))
         c.boxPressed.connect(lambda kind: self.status.emit(BOXES[kind], "hint"))
         c.placed.connect(self._place_bar)
         c.pageChanged.connect(self._page_changed)
@@ -388,11 +391,14 @@ class EditView(QWidget):
         else:
             self.banner.say()
         first = [doc.page_text(i) for i in range(min(doc.page_count, 3))]
-        empty = not any(p.lines for p in first)
+        scan = any(map(doc.pictured, range(len(first))))
+        empty = not any(len(p.lines) > len(doc.pictured(i)) for i, p in enumerate(first))
         problem = empty and next((p.problem for p in first if p.problem), "")
         self.hint.setText(
             "This file can be read and searched, but not changed." if doc.locked else
             f"The text on these pages cannot be edited. {problem}" if problem else
+            "These pages are pictures, probably scans. You can search their text, but this version "
+            "cannot change it. Metadata can be edited." if empty and scan else
             "No text was found on these pages. They are probably scanned images, which this "
             "version cannot edit." if empty else
             "Click any text on the page and type. It keeps its font, size, colour and place. "
@@ -587,6 +593,13 @@ class EditView(QWidget):
                 return
         if rows:
             self.select(page, next((i for i in rows if seen(page, i)), rows[0]), 0)
+        else:
+            self.status.emit(self._nothing_here(), "hint")
+
+    def _nothing_here(self) -> str:
+        """Why no line of this page can be selected."""
+        return BOXES["scan"] if self.doc.pictured(self.canvas.current) else \
+            "This page has no text that can be edited."
 
     def _menu(self, at):
         menu = self.field.createStandardContextMenu()
@@ -607,6 +620,9 @@ class EditView(QWidget):
             self.status.emit(self.doc.locked, "warn")
             return
         if not may_change(self, self.doc):
+            return
+        if index in self.doc.pictured(page):
+            self.status.emit(BOXES["scan"], "hint")
             return
         text = self.doc.page_text(page)
         line = text.lines[index]

@@ -12,7 +12,7 @@ from itertools import accumulate
 import pikepdf
 from fontTools.ttLib import TTFont
 
-from . import follow
+from . import drawn, follow
 from . import fonts as F
 from .content import SPACE_GAP, Char, EditError, Line, PageText, line_box, meet
 from .diffing import Matcher
@@ -504,7 +504,9 @@ def edit_line(doc, page_text: PageText, line: Line, new: str | None, align: str 
                 notes.append(f"The line now runs into “{o.text.strip()[:30]}”.")
                 break
     objects = dict.fromkeys(pieces, b"")
-    if alone:
+    if not alone:
+        drawn.along(doc, page_text, [track])        # finish() must not be the first to refuse
+    else:
         objects, more, notes_ = finish(doc, page_text, pieces, [track])
         boxes += more
         notes += notes_
@@ -558,6 +560,7 @@ def _track(track, line, found, kept_text, targets, deleted, restyled):
     for i, j, what in found:
         n = len(news) if restyled else len(what)
         mine, at = news[at:at + n], at + n
+        track.fresh += [(n, i, j) for n in mine if n.pen]
         for n in mine:
             if n.was is not None and n.was.op:
                 x0, x1, _ = track.places.get(n.was, (n.target, 0.0, 0.0))
@@ -577,7 +580,12 @@ def _track(track, line, found, kept_text, targets, deleted, restyled):
 def finish(doc, page_text: PageText, pieces: dict, moved: list) -> tuple[dict, list, list]:
     """(objects, areas, notes) with everything along that stands on the text that moved."""
     more, objects, boxes, notes = follow.along(doc, page_text, moved)
-    pieces = {sid: [*pieces.get(sid, ()), *more.get(sid, ())] for sid in {*pieces, *more}}
+    shapes, areas = drawn.along(doc, page_text, moved)
+    boxes += areas
+    for sid, new in shapes.items():     # a bar that is a letter's drawing is no underline
+        more[sid] = [e for e in more.get(sid, ()) if separate({sid: new}, {sid: [e]})]
+    pieces = {sid: [*pieces.get(sid, ()), *more.get(sid, ()), *shapes.get(sid, ())]
+              for sid in {*pieces, *more, *shapes}}
     return {**rewritten(doc, pieces), **objects}, boxes, notes
 
 
@@ -733,6 +741,8 @@ def _as_pen(host, op):
     # Letters can be filled or invisible (3) in turn. Outlined ones have a second color, and the
     # ones from 4 on cut out what is drawn later.
     if host.mode != op.mode and {host.mode, op.mode} != {b"0", b"3"}:
+        return None
+    if host.alpha != op.alpha:
         return None
     if host.fill != op.fill and op.mode not in (b"0", b"3"):
         return None
