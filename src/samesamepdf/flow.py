@@ -9,8 +9,9 @@ import re
 import statistics
 from collections import Counter
 
-from . import edit
+from . import edit, follow
 from .content import Char, Line
+from .content import apply as moved
 from .edit import EditError
 
 BULLET = re.compile(r"^\s*([•‣◦▪●○■□–—*·\uf0b7\uf0a7-]\s|\(?[0-9a-zA-Z]{1,3}[.)]\s)")
@@ -31,8 +32,8 @@ SUSPENDED = frozenset("and or nor to und oder bis et ou y o e".split())
 SQUEEZE = (0, 0.04, 0.07)   # of the font size, that word gaps may shrink; typesetters go further
 
 
-FULL = ("This paragraph has no room for the extra words: its last line is full. Shorten the text a "
-        "little.")
+FULL = ("The extra words need one more line than this paragraph has, and the text below it does "
+        "not move. Shorten the text a little.")
 
 
 class NoRoom(EditError):
@@ -149,6 +150,24 @@ def runs_into(lines: list[Line], line: Line, index: int) -> Line | None:
                 and old.x1 - 0.1 * size <= o.x0 < end), key=lambda o: o.x0, default=None)
 
 
+def crosses(doc, page_text, line: Line, index: int) -> bool:
+    """Whether a line, as edited, reaches over an upright rule beside it, such as a table's."""
+    old, shapes = page_text.lines[index], follow._shapes(doc, page_text)
+    if not (line.text.strip() and old.text.strip()):
+        return False
+    size, (a, b), (c, d) = old.main.height, edit._ink(old), edit._ink(line)
+    if d <= b + 0.02 * size and c >= a - 0.02 * size:
+        return False
+    axes, near = follow._Axes(old.angle), 0.1 * size
+    for s in shapes:
+        x0, x1, low, high = follow._span(axes, [moved(s.ctm, *p) for p in s.points])
+        if x1 - x0 <= max(2, 0.15 * size) and low < old.base + near \
+                and high > old.base + 0.5 * size and (
+                    b - near <= x0 < d and x1 >= b or a + near >= x1 > c and x0 <= a):
+            return True
+    return False
+
+
 def next_line(lines: list[Line], line: Line) -> Line | None:
     """The line that continues this one in the same paragraph."""
     if not line.text.strip():
@@ -215,6 +234,8 @@ def fit(before: list[Line], line: Line, index: int) -> tuple[float, float, bool]
                and o.text.strip() and _style_of(o) == style for o in before):
         return None
     members, right = paragraph(before, index)
+    if len(members) < 2 and edit._ink(old)[1] > right - 0.1:
+        return None             # the widest one says nothing about the room it has
     used, room = _natural(line), right - old.x0
     slack = 0.04 * _main_op(line).em * (len(line.text.split()) - 1) \
         if len(members) > 1 and _justified(members, before) else 0
@@ -356,7 +377,7 @@ def apply(doc, page: int, index: int, new: str, squeeze: float = 0) -> list:
                 [(cut - len(front), end - len(front), "")] if cut < end else [])
         carry = chars[start:end]
         away = line.chars[changes[-1][0]:changes[-1][1]] if changes else []
-        if carry and any(c.copies for c in (*away, *line.chars)):
+        if carry and edit.layer(line, 0):
             raise EditError(edit.TWICE)
         if carry and any(anchor in away for anchor, _ in line.marks):
             raise EditError("A word that would move carries a small raised or lowered mark. "

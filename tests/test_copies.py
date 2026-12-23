@@ -170,3 +170,21 @@ def test_the_area_of_a_line_covers_its_shadow_and_outline():
     top, below = changed_area(line)
     assert top == pytest.approx(line.bbox)
     assert below == pytest.approx((top[0] + 6 - 8, top[1] - 6 - 8, top[2] + 6 + 8, top[3] - 6 + 8))
+
+
+def with_a_stray_space(row: str, k: int, x=40, y=200) -> bytes:
+    """A row whose space k is drawn once more by itself, as some programs do between two pieces."""
+    left = x + sum(wide(c) for c in row[:k])
+    return b"1 0 0 1 %.3f %d Tm ( ) Tj 1 0 0 1 %d %d Tm (%s) Tj " % (left, y, x, y, row.encode())
+
+
+@pytest.mark.parametrize("new", ["Total sum due by Friday", "Totals due by Friday",
+                                 "Total due by Friday!", "Totaldue by Friday"])
+def test_text_beside_a_doubled_space_is_drawn_once(new):
+    doc = Document(raw_pdf(b"BT /F1 12 Tf " + with_a_stray_space(ROW, 5) + b"ET"))
+    line, = doc.page_text(0).lines
+    assert line.text == ROW and line.chars[5].copies
+    doc.edit_text(0, 0, new)
+    line, = doc.page_text(0).lines
+    assert line.text == new and not any(c.copies for c in line.chars if c.text.strip())
+    assert compare(doc.base, doc.data, doc.state.touched).clean

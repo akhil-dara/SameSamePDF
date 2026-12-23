@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pikepdf
 import pytest
+from conftest import ARIAL, arial_pdf
 from fontTools import subset
 from fontTools.ttLib import TTFont
 from pikepdf import Array, Dictionary, Name
@@ -117,3 +118,36 @@ def test_a_font_with_another_name_is_left_alone():
     doc = Document(web_pdf(path, "AAAAAA+SomethingElse"))
     with pytest.raises(EditError, match="not installed"):
         doc.edit_text(0, 0, TEXT + " XQ")
+
+
+def two_entries() -> bytes:
+    """One font program with two entries, as Word writes it: one of them is only for a space."""
+    with pikepdf.open(io.BytesIO(arial_pdf("Sample text 2024", "word"))) as pdf:
+        there = pdf.pages[0].Resources.Font
+        there["/A"] = pdf.make_indirect(pikepdf.Dictionary(
+            Type=pikepdf.Name.Font, Subtype=pikepdf.Name.TrueType, FirstChar=32, LastChar=32,
+            BaseFont=pikepdf.Name("/ABCDEF+ArialMT"), Encoding=pikepdf.Name.WinAnsiEncoding,
+            Widths=[278], FontDescriptor=there.F.DescendantFonts[0].FontDescriptor))
+        buf = io.BytesIO()
+        pdf.save(buf)
+        return buf.getvalue()
+
+
+@pytest.mark.skipif(not ARIAL.exists(), reason="needs Arial")
+@pytest.mark.parametrize("ahead", [False, True])
+def test_an_entry_without_letters_does_not_speak_for_the_other(monkeypatch, ahead):
+    """What is known about a font program must not depend on which entry was looked at first."""
+    monkeypatch.setattr(fonts, "installed_faces", lambda family: [(ARIAL, 0)])
+    data = two_entries()
+    if ahead:
+        fonts.prepare(data, 0)
+    with pikepdf.open(io.BytesIO(data)) as pdf:
+        cache, there = fonts.FontCache(), pdf.pages[0].Resources.Font
+        copy, why = fonts.find_installed(cache.get(there.A))
+        if not copy:
+            assert "too few letters" in why and "different version" not in why
+        copy, why = fonts.find_installed(cache.get(there.F))
+        assert copy and copy.exact and not why
+    doc = Document(data)
+    doc.edit_text(0, 0, "Sample journal 2024")
+    assert doc.page_text(0).lines[0].text == "Sample journal 2024"

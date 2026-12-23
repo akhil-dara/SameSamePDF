@@ -24,6 +24,7 @@ Please do not attach confidential documents.
 | **Edit → document** | A damaged file, or a change that nobody asked for | Each edit is read back and compared with the original. The Check screen compares pixels, text, structure and metadata, and reports what differs. Encrypted files cannot be changed. Signed files are saved as an added revision, so the signed bytes stay as they were |
 | **Metadata import** | Values that bring other content along | An import copies the values of the chosen fields and nothing else. *Remove all metadata* checks the saved copy and lists anything that it could not remove |
 | **Saving** | A lost or half-written file | The new file is written next to the old one, flushed to disk and then put in its place in one step |
+| **Unsaved changes → disk** | Content of a document left behind, or a prepared note that runs code | Unsaved changes are kept in the settings folder only until they are saved, discarded or undone. The notes are JSON. A note can only repeat the app's own edits, and it is used only with the exact file it was made for |
 | **Build and release** | A substituted dependency or action | Releases are built from exact versions with checksums (`pip --require-hashes`). Actions are pinned to commits and the default token is read-only. Only a separate job, which runs nothing from the repository, can create a release, and it stays a draft until it is published by hand |
 
 ## Security review

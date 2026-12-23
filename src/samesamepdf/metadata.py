@@ -7,6 +7,7 @@ import json
 import re
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta, timezone
+from functools import partial
 from pathlib import Path
 
 import pikepdf
@@ -164,6 +165,15 @@ _ATTR = re.compile(r"""(?<![\w:.-])([\w:.-]++)\s*=\s*(?:"([^"]*)"|'([^']*)')""")
 
 def _parser():
     return etree.XMLParser(resolve_entities=False, no_network=True, huge_tree=False)
+
+
+def element_text(element) -> str | None:
+    """A property as XML text, for keeping it outside the program."""
+    return None if element is None else etree.tostring(element, encoding="unicode", with_tail=False)
+
+
+def element_of(text: str | None):
+    return None if text is None else etree.fromstring(text.encode(), _parser())
 
 
 def _canonical(root) -> bytes:
@@ -480,7 +490,7 @@ class Row:
                 and not same_value(self.info_key, self.info, self.xmp))
 
 
-LABELS = {"CreationDate": "Created", "ModDate": "Modified", "Creator": "Created with",
+LABELS = {"CreationDate": "Created", "ModDate": "Modified", "Creator": "Creator program",
           "Producer": "PDF producer"}
 GROUPS = ("Description", "Dates and software", "Custom", "Identity and history",
           "Standards claims")
@@ -493,7 +503,7 @@ GROUP_NOTES = {
 
 
 # These describe the bytes or pages of one file and are wrong in any other.
-FILE_FACTS = {"dam:sha1", "dam:size", "dam:extracted", "xmpTPg:NPages"}
+FILE_FACTS = {"dam:sha1", "dam:size", "dam:extracted", "xmpTPg:NPages", "pdf:PDFVersion"}
 
 
 def _group(info_key, name) -> str:
@@ -736,8 +746,8 @@ def change(doc, info=None, xmp=None, label="Edit metadata", namespaces=None):
         one = [v or "" for v in diff[0][1:3]] if len({d[0] for d in diff}) == 1 else (
             "", f"{len({d[0] for d in diff})} fields")
         doc.one_step(state, Step(
-            "metadata", label, lambda d: change(d, info, xmp, label, namespaces),
-            before=one[0], after=one[1]))
+            "metadata", label, partial(change, info=info, xmp=xmp, label=label,
+                                       namespaces=namespaces), before=one[0], after=one[1]))
     return bool(objects or trailer)
 
 
@@ -793,14 +803,37 @@ def rename_field(doc, old: str, new: str):
     return change(doc, {old: None, new: meta.info[old]}, {}, f"Rename {old} to {new}")
 
 
-def set_field(doc, row: Row, text: str | None, store: str = "both"):
-    """Edit one row. "both" writes to every store the file already uses."""
+def named(doc, name: str) -> Row | None:
+    """The field that a typed name stands for: one the file has, or one of the usual ones."""
+    want = name.strip().casefold()
+    return next((r for r in rows(read(doc)) if want in (
+        n.casefold() for n in (r.info_key, r.xmp_name, r.label) if n)), None)
+
+
+def add_field(doc, name: str, value: str):
+    """Add a field that the file does not have yet."""
+    name = name.strip()
+    if not name:
+        raise MetadataError("A field needs a name.")
+    r = named(doc, name)
+    if r and (r.info is not None or r.xmp is not None):
+        raise MetadataError(f"This file already has the field {r.label}. Change its value in the "
+                            "list.")
+    if r:
+        return set_field(doc, r, value, "xmp" if ":" in name else "both", f"Add {r.label}")
+    return change(doc, *(({}, {name: value}) if ":" in name else ({name: value}, {})),
+                  f"Add {name}")
+
+
+def set_field(doc, row: Row, text: str | None, store: str = "both", label: str = "",
+              typed: str = ""):
+    """Edit one row. "both" writes to every store the file already uses, and to the one typed in."""
     meta, info, xmp = read(doc), {}, {}
-    if store in ("both", "info") and row.info_key and (
-            store == "info" or row.info is not None or meta.info or not meta.xmp):
+    if row.info_key and ("info" in (store, typed) or store == "both" and (
+            row.info is not None or meta.info or not meta.xmp)):
         info[row.info_key] = text
-    if store in ("both", "xmp") and row.xmp_name and (
-            store == "xmp" or meta.xmp or not row.info_key):
+    if row.xmp_name and ("xmp" in (store, typed) or store == "both" and (
+            meta.xmp or not row.info_key)):
         xmp[row.xmp_name] = text
     if text is not None and row.info_key in DATES:
         d = parse_date(text)
@@ -811,7 +844,7 @@ def set_field(doc, row: Row, text: str | None, store: str = "both"):
         xmp = {k: text if "T" in text else iso_date(d) for k in xmp}
     if row.key == "Keywords" and store == "both":
         xmp |= _follow(meta, (row.info, row.xmp), text)
-    return change(doc, info, xmp, f"Edit {row.label}")
+    return change(doc, info, xmp, label or f"Edit {row.label}")
 
 
 def sync(doc, prefer: str = "xmp", key: str | None = None):
@@ -883,10 +916,13 @@ def import_fields(doc, source: Metadata, keys) -> bool:
 # --------------------------------------------------------------------- templates
 
 def export_template(meta: Metadata) -> dict:
+    """The fields that can be used in another document: not what identifies this one."""
     out: dict = {"info": meta.info_text(), "xmp": {}}
     for name, p in meta.xmp.properties().items() if meta.xmp else ():
         prefix = name.partition(":")[0]
         if p.kind == "struct" or name.startswith(p.address):    # it has no prefix to call it by
+            continue
+        if _group(None, name) == "Identity and history":
             continue
         out["xmp"][name] = p.text
         if NAMESPACES.get(prefix) != p.address:     # another file cannot know what it stands for
@@ -937,9 +973,8 @@ def apply_template(doc, t: dict) -> bool:
 
 # ------------------------------------------------------------------- saving dates
 
-def touch_dates(doc) -> dict:
-    """Update modified dates the file already has. Never adds a field."""
-    now = datetime.now().astimezone().replace(microsecond=0)
+def touch_dates(doc, now: datetime) -> dict:
+    """Set the modified dates the file already has. Never adds a field."""
     meta = read(doc)
     info = {"ModDate": pdf_date(now)} if "ModDate" in meta.info else {}
     xmp = {}
@@ -1044,6 +1079,8 @@ def scrub(data: bytes) -> tuple[bytes, ScrubReport]:
         if isinstance(info, pikepdf.Dictionary):
             old |= {str(v) for v in (info[k] for k in info.keys()) if isinstance(v, pikepdf.String)}
         del pdf.trailer["/Info"]
+    if "/ID" in pdf.trailer:
+        del pdf.trailer["/ID"]      # its first half stays the same through all versions of a file
     if before.xmp_raw:
         rep.removed.append("XMP metadata")
     counts: dict[str, int] = {}

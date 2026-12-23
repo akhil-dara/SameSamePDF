@@ -12,8 +12,9 @@ from functools import cached_property
 import pikepdf
 
 from .fonts import FontCache, FontsFull
-from .rawpdf import DamagedPdf, TooLarge, decode_string, next_token, number, take
+from .rawpdf import WS, DamagedPdf, TooLarge, decode_string, next_token, number, take
 
+MOST_LEFT = 1 << 16         # bytes that a part of a page may leave for the next one to finish
 MOST_CONTENT = 256 << 20    # bytes of operators that one stream may unpack to
 MOST_WORK = 10_000_000      # steps to read one page; the fullest real ones take a tenth
 
@@ -215,8 +216,9 @@ class Line:
     @cached_property
     def main(self) -> ShowOp:
         """The operator that draws most of the visible letters, so not a bullet's."""
-        return Counter(c.op for c in self.chars
-                       if c.op and not c.text.isspace()).most_common(1)[0][0]
+        drawn = [c for c in self.chars if c.op]     # an edit can leave a line with only a space
+        return Counter(c.op for c in [c for c in drawn if not c.text.isspace()]
+                       or drawn).most_common(1)[0][0]
 
     @cached_property
     def ops(self):
@@ -244,7 +246,16 @@ class PageText:
     drawn: dict | None = None
     pictured: frozenset | None = None
     problem: str = ""           # why there are no lines, if that is not how the page is
+    # A page can store its content in parts, and an instruction can begin in one part and end in
+    # the next. Such a part is read, and its spans are counted, with what the one before it left
+    # unfinished: part -> (that text, the part before, where it starts there).
+    heads: dict = field(default_factory=dict)
     source: object = None       # the open file it was read from, which has to stay open
+
+    def data(self, doc, sid: int) -> bytes:
+        """The content of a stream as the page was read, which is what all spans refer to."""
+        head = self.heads.get(sid)
+        return head[0] + doc.stream_data(sid) if head else doc.stream_data(sid)
 
 
 @dataclass
@@ -277,6 +288,7 @@ _DRAWING = re.compile(
 _FLAT = re.compile(rb"(?:[^\[\]<>(){}/%]++|\((?:[^()\\]++|\\.)*+\)|<[0-9A-Fa-f\x00\t\n\x0c\r ]*+>)*+\]",
                    re.S)
 PAINT = re.compile(rb"(?<![^\x00\t\n\x0c\r ])(?:[SsFn]|[fBb]\*?)(?![^\x00\t\n\x0c\r ])")
+_PATH = re.compile(rb"(?<![^\x00\t\n\x0c\r ])(?:re|[mlcvyh])(?![^\x00\t\n\x0c\r ])")
 _FILL = re.compile(rb"(?<![-+.\d])((?:[-+.\d]++" + _WS + rb"++){1,4})(rg|g|k|sc)(?=" + _WS + rb"|$)")
 _LAST_NUMBER = re.compile(rb"(?<![^\x00\t\n\x0c\r ])(\d+\.?\d*|\.\d+)" + _WS + rb"+\Z")
 _FRAME = re.compile(rb"(" + _WS + rb"*+(?:[-+.\d]++" + _WS + rb"++)*+)(cm|q|Q)(?=" + _WS + rb"|$)")
@@ -330,8 +342,9 @@ class Interpreter:
         except (AttributeError, KeyError):
             resources = pikepdf.Dictionary()
         try:
+            left = None
             for s in streams:
-                self._run(s, resources, 0)
+                left = self._run(s, resources, 0, left)
             if self.misfits:
                 self._own_widths()
             self.result.lines = build_lines(self.result.ops, self.budget)
@@ -376,7 +389,11 @@ class Interpreter:
             raise TooMuch("This page holds more than this program can take apart.")
         self.stack.append(copy(self.state))
 
-    def _run(self, stream, resources, depth):
+    def _run(self, stream, resources, depth, left=None) -> tuple | None:
+        """Read a stream. left: what the part of the page before it left unfinished.
+
+        Returns the same about this one, as (text, stream number, where it starts).
+        """
         sid = stream.objgen[0]
         if sid in self.result.ops:      # a form drawn twice: positions are ambiguous
             if sid not in self.again:
@@ -390,6 +407,9 @@ class Interpreter:
             raise TooMuch("This page holds more than this program can take apart.") from exc
         except _BROKEN:
             return      # viewers cannot draw this part either
+        if left:
+            self.result.heads[sid] = left
+            data = left[0] + data
         self.budget.spend(len(data) // 64)      # it had to be unpacked, whatever is in it
         ops = self.result.ops.setdefault(sid, [])
         args, pos, spend = [], 0, self.budget.spend
@@ -418,6 +438,7 @@ class Interpreter:
                     elif self.stack:
                         self.state = self.stack.pop()
                     continue
+            s = pos
             try:
                 tok = next_token(data, pos)
                 if tok is None:
@@ -427,8 +448,10 @@ class Interpreter:
                     flat = _FLAT.match(data, pos) if kind == "[" else None
                     pos = flat.end() if flat else self._skip(data, pos)
                     spend((pos - s) // 16)
-            except DamagedPdf:
-                break       # breaks off in the middle; what was read up to here still holds
+            except DamagedPdf:      # breaks off in the middle; what was read still holds
+                if data[s:s + 1] == b"[":
+                    args.append(("[", s, len(data)))
+                break
             if kind in ("[", "<<"):
                 args.append((kind, s, pos))
                 continue
@@ -447,6 +470,21 @@ class Interpreter:
                 except _BROKEN:
                     pass    # malformed operator; viewers skip these as well
             args = []
+        start = self._unfinished(data, sid, args[0][1] if args else len(data))
+        if not depth and 0 < len(data) - start <= MOST_LEFT:
+            return data[start:] + b"\n", sid, start
+        return None
+
+    def _unfinished(self, data, sid, start) -> int:
+        """Where the last instruction begins that has no end here; a shape needs to be painted."""
+        for found in (self.result.drawings, self.result.curves):
+            if found and found[-1][0] == sid and not data[found[-1][2]:start].strip(WS):
+                _, a, b, _ = found[-1]
+                for paint in PAINT.finditer(data, a, b):
+                    a = paint.end()
+                if _PATH.search(data, a, b):
+                    return a
+        return start
 
     def _color(self, data, start, end):
         """Note the last colour for filling that is set in a run of drawing operators."""
@@ -794,6 +832,68 @@ def build_lines(ops_by_stream: dict, budget: _Budget | None = None) -> list[Line
     return lines
 
 
+def _on_each_other(a: tuple, b: tuple) -> bool:
+    """Whether one of two letters, as (left, right), covers much of the other."""
+    return min(a[1], b[1]) - max(a[0], b[0]) > 0.4 * min(a[1] - a[0], b[1] - b[0])
+
+
+def _spots(chars: list, em: float) -> list[tuple]:
+    """Where the letters of one operator are, from left to right, as (left, right).
+
+    Some files state widths that are far too large. A letter ends where the next one begins,
+    and none is taken to be wider than most letters are.
+    """
+    seen = [c for c in chars if c.text.strip()]
+    ends = [n.x0 for n in seen[1:]] + [math.inf]
+    return [(c.x0, min(c.x1, max(end, c.x0), c.x0 + 0.6 * em)) for c, end in zip(seen, ends)]
+
+
+def _apart(chars: list, budget: _Budget) -> list[list]:
+    """The characters of a row, in several parts if words of it lie on top of others.
+
+    Each part can be read and changed by itself then. An accent of its own on a letter, or
+    letters that only touch, are no reason to take a row apart.
+    """
+    if not any(a.op is not b.op and _on_each_other((a.x0, a.x1), (b.x0, b.x1))
+               for a, b in zip(chars, chars[1:]) if a.x1 > b.x0):
+        return [chars]
+    runs: dict = {}
+    for c in chars:
+        runs.setdefault(c.op, []).append(c)
+    parts: list = []        # (where its letters are, in order, and its characters)
+    last = None             # the part that the operator before went to
+    for op in sorted(runs, key=lambda o: o.order):
+        own = runs[op]
+        spots = _spots(own, op.em)
+        best, least = None, math.inf
+        for part in parts:
+            there, _ = part
+            budget.spend(len(spots) + 1)
+            hits, below = [], set()
+            for i, s in enumerate(spots):
+                k = bisect_left(there, s)
+                if on := [o for o in there[max(k - 2, 0):k + 2] if _on_each_other(s, o)]:
+                    hits.append(i)
+                    below.update(on)
+            if len(below) > 1 and (len(hits) > 2 or len(hits) == 2 and (
+                    len(spots) < 5 or hits[1] <= hits[0] + 2)):
+                continue
+            k = bisect_left(there, (own[0].x0,))
+            far = min(abs(own[0].x0 - there[k - 1][1]) if k else math.inf,
+                      abs(there[k][0] - own[-1].x1) if k < len(there) else math.inf)
+            far -= 0.3 * op.em if part is last else 0
+            if best is None or far < least:
+                best, least = part, far
+        if best is None:
+            best = [], []
+            parts.append(best)
+        for s in spots:
+            insort(best[0], s)
+        best[1].extend(own)
+        last = best
+    return [sorted(p, key=lambda c: c.x0) for _, p in parts] if len(parts) > 1 else [chars]
+
+
 def _rows(ops_by_stream: dict, below: set, budget: _Budget) -> list[Line]:
     """build_lines without the characters given by their ids."""
     order: list = []
@@ -818,9 +918,11 @@ def _rows(ops_by_stream: dict, below: set, budget: _Budget) -> list[Line]:
             else:
                 insort(heights, (op.base, len(order)))
                 order.append((op.angle, op.base, chars))
-    lines = []
-    for angle, base, chars in order:
-        chars.sort(key=lambda c: c.x0)
+    lines, rows = [], []
+    for angle, base, row in order:
+        row.sort(key=lambda c: c.x0)
+        rows += ((angle, base, part) for part in _apart(row, budget))
+    for angle, base, chars in rows:
         current, last = [], None        # last: the character before
         for c in chars:
             op = c.op

@@ -7,7 +7,7 @@ import json
 import re
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QLocale, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QKeySequence, QPalette, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -35,11 +35,24 @@ from .. import metadata as M
 from ..document import ReadOnly, write_file
 from ..rawpdf import DamagedPdf
 from . import theme
-from .widgets import Message, button, label, may_change, reason, row, shorten, tip, tool
+from .widgets import (
+    Message,
+    button,
+    label,
+    may_change,
+    opens,
+    reason,
+    restyle,
+    row,
+    shorten,
+    tip,
+    tool,
+)
 
 ERRORS = (M.MetadataError, ReadOnly, DamagedPdf, OSError)
 ROLE = Qt.ItemDataRole.UserRole
 LONG = ROLE + 5
+NOTE = ROLE + 6         # what to say after a value that is not part of it
 PDFS = "PDF files (*.pdf)"
 MOST_ROWS = 2000        # fields listed; a real document has a few dozen
 LONGEST = 20_000        # characters of a value that can be typed over in its cell
@@ -55,7 +68,8 @@ NAMES = {   # XMP names in plain words; the name itself is in the tooltip
     "xmpRights:Marked": "Copyrighted", "xmpRights:WebStatement": "Copyright web page",
     "xmpRights:UsageTerms": "Terms of use", "pdfaid:part": "PDF/A part",
     "pdfaid:conformance": "PDF/A level", "pdfuaid:part": "PDF/UA part",
-    "xmpTPg:NPages": "Number of pages", "photoshop:ColorMode": "Colour mode"}
+    "xmpTPg:NPages": "Number of pages", "pdf:PDFVersion": "PDF version",
+    "photoshop:ColorMode": "Colour mode"}
 
 
 def field_name(name: str) -> str:
@@ -66,6 +80,16 @@ def field_name(name: str) -> str:
 
 def _is_date(r) -> bool:
     return r.info_key in M.DATES or r.xmp_name == "xmp:MetadataDate"
+
+
+def _saving_sets(r) -> bool:
+    return r.info_key == "ModDate" or r.xmp_name == "xmp:MetadataDate"
+
+
+def _day_first() -> bool:
+    """Whether this computer writes the day before the month."""
+    order = QLocale.system().dateFormat(QLocale.FormatType.ShortFormat)
+    return "d" in order.partition("M")[0]
 
 
 def _cell(text: str) -> str:
@@ -89,6 +113,8 @@ class Delegate(QStyledItemDelegate):
         if index.parent().isValid() and index.column() in self.columns and not opt.text:
             opt.text = index.data(ROLE + 1) or "Not set"
             opt.palette.setColor(QPalette.ColorRole.Text, QColor(theme.c["muted"]))
+        elif note := index.data(NOTE):
+            opt.text += f"  ({note})"
         opt.text = opt.text.replace("\n", " ")
 
     def createEditor(self, parent, opt, index):
@@ -105,8 +131,20 @@ class Delegate(QStyledItemDelegate):
         ed.setGeometry(opt.rect)        # the whole cell, so the text has room
 
 
+class Tree(QTreeWidget):
+    """A table in sections. The arrow keys go from row to row and pass over the headings."""
+
+    def moveCursor(self, action, modifiers):
+        at = super().moveCursor(action, modifiers)
+        way = QAbstractItemView.CursorAction
+        up = action in (way.MoveUp, way.MovePageUp, way.MovePrevious)
+        while at.isValid() and not at.flags() & Qt.ItemFlag.ItemIsSelectable:
+            at = self.indexAbove(at) if up else self.indexBelow(at)
+        return at if at.isValid() else self.currentIndex()
+
+
 def tree(headers, stretch) -> QTreeWidget:
-    t = QTreeWidget()
+    t = Tree()
     t.setHeaderLabels(headers)
     t.setRootIsDecorated(False)
     t.setIndentation(0)
@@ -142,7 +180,7 @@ class MetadataView(QStackedWidget):
     def __init__(self, settings=None):
         super().__init__(objectName="page")
         self.settings = settings
-        self.doc, self.filling = None, False
+        self.doc, self.filling, self.touch = None, False, True
         self.addWidget(self._fields_page())
         self.addWidget(self._import_page())
 
@@ -159,7 +197,7 @@ class MetadataView(QStackedWidget):
         self.more = button("Templates", icon="template")
         self.template_menu = QMenu(self.more)
         self.template_menu.aboutToShow.connect(self._fill_templates)
-        self.more.setMenu(self.template_menu)
+        opens(self.more, self.template_menu)
         self.scrub_btn = tool("more", "More", "More")
         self.scrub_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         menu = QMenu(self.scrub_btn)
@@ -168,15 +206,15 @@ class MetadataView(QStackedWidget):
         self.scrub_btn.setMenu(menu)
         v.addLayout(row(label("Metadata", "title"), None, self.import_btn, self.add_btn,
                         self.more, self.scrub_btn))
-        v.addWidget(label("A PDF can keep the same facts in two places: document information and "
-                          "XMP. Double-click a value, or press F2, to change it.", "muted", True))
+        self.about = label("", "muted", True)
+        v.addWidget(self.about)
         self.table = tree(["Field", "Document information", "XMP", ""], (1, 2))
         self.table.setAccessibleName("Metadata fields")
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.DoubleClicked
                                    | QAbstractItemView.EditTrigger.EditKeyPressed)
         self.table.setItemDelegate(Delegate(self.table, (1, 2)))
         self.table.itemChanged.connect(self._edited)
-        self.table.currentItemChanged.connect(lambda *_: self._enable())
+        self.table.currentItemChanged.connect(lambda *_: self._chosen_row())
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.table.customContextMenuRequested.connect(
             lambda p: self.row_menu(self.table.itemAt(p), self.table.viewport().mapToGlobal(p)))
@@ -192,7 +230,7 @@ class MetadataView(QStackedWidget):
         self.match_btn = button("Make both match", icon="link")
         self.match_menu = QMenu(self.match_btn)
         self.match_menu.aboutToShow.connect(self._fill_match)
-        self.match_btn.setMenu(self.match_menu)
+        opens(self.match_btn, self.match_menu)
         self.remove_btn = button("Remove field", icon="trash", tip="Delete", slot=self.remove_field)
         v.addLayout(row(self.both, None, self.match_btn, self.remove_btn))
         return w
@@ -207,12 +245,17 @@ class MetadataView(QStackedWidget):
         if not self.doc:
             return
         keep = self.table.currentItem().data(0, ROLE) if self.table.currentItem() else None
+        column = self.table.currentColumn()
+        # Clearing the table takes the cell that is being typed in away, and with it the focus.
+        focus = QApplication.focusWidget()
+        typing = focus is not None and (focus is self.table or self.table.isAncestorOf(focus))
         self.filling = True
         self.table.clear()
         meta = self.doc.metadata
         every = M.rows(meta)
         self.rows = {r.key: r for r in every[:MOST_ROWS]}
-        groups, conflicts = {}, 0
+        groups, conflicts, note = {}, 0, self._date_note()
+        self.about.setText(self._explain(meta))
         for r in self.rows.values():
             if r.group not in groups:
                 groups[r.group] = group_item(self.table, r.group)
@@ -231,6 +274,8 @@ class MetadataView(QStackedWidget):
                     it.setData(col, ROLE + 1, "–")
                 elif v is None and col == 2 and meta.problem:
                     it.setData(col, ROLE + 1, "Not readable")
+                elif v and _saving_sets(r):
+                    it.setData(col, NOTE, note)
             if not self.doc.locked:
                 it.setFlags(it.flags() | Qt.ItemFlag.ItemIsEditable)
             if r.conflict:
@@ -239,8 +284,10 @@ class MetadataView(QStackedWidget):
                 it.setText(3, "Differ")
                 it.setToolTip(3, "The two places disagree")
             if r.key == keep:
-                self.table.setCurrentItem(it)
+                self.table.setCurrentItem(it, column)
         self.table.expandAll()
+        if typing:
+            self.table.setFocus()
         self.filling = False
         if meta.problem:
             self.message.say(meta.problem + " Document information can still be edited.", "warn")
@@ -258,6 +305,27 @@ class MetadataView(QStackedWidget):
         for b in (self.import_btn, self.add_btn, self.scrub_action):
             b.setEnabled(not self.doc.locked)
         self._enable()
+        if self.currentIndex() == 1:        # an undo, for example, while choosing what to import
+            ticked = set(self._chosen())
+            self._plan(*self.planned, lambda i: i.row.key in ticked)
+
+    def _date_note(self) -> str:
+        """What saving will do to the modified date, as long as it is not what the table shows."""
+        d = self.doc
+        if d.locked or not d.modified or d.state.dates_set:
+            return ""
+        if self.touch:
+            return "set to now when you save"
+        return f"stays {dates.show(M.iso_date(d.stamped))}, as saved" if d.stamped else ""
+
+    def _explain(self, meta) -> str:
+        out = "A PDF can keep the same facts in two places: document information and XMP."
+        if self.doc.locked:
+            return out
+        out += " Double-click a value, or press Enter, to change it."
+        if not meta.xmp and not meta.problem:
+            out += " This file has no XMP. A value typed in that column adds it."
+        return out
 
     @staticmethod
     def _renames(r) -> bool:
@@ -318,16 +386,32 @@ class MetadataView(QStackedWidget):
         return dates.show(value or "") if _is_date(r) else shorten(value or "", LONGEST)
 
     def eventFilter(self, w, e):
-        """Enter changes the selected value, as F2 does."""
-        if e.type() == QEvent.Type.KeyPress and e.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) \
-                and self._row() and self.table.state() != self.table.State.EditingState:
-            self._edit_value(self.table.currentItem(), self._row())
-            return True
+        """Enter or F2 changes the selected value. Left and Right go to the other place."""
+        if e.type() == QEvent.Type.KeyPress and self._row() \
+                and self.table.state() != self.table.State.EditingState:
+            key, it, col = e.key(), self.table.currentItem(), self.table.currentColumn()
+            if key in (Qt.Key.Key_Left, Qt.Key.Key_Right):
+                col += 1 if key == Qt.Key.Key_Right else -1
+                self.table.setCurrentItem(it, min(max(col, 0), 2))
+                return True
+            if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter) \
+                    or key == Qt.Key.Key_F2 and (col or not self._renames(self._row())):
+                self._edit_value(it, self._row())
+                return True
         return super().eventFilter(w, e)
 
     def _row(self):
         it = self.table.currentItem()
         return self.rows.get(it.data(0, ROLE)) if it else None
+
+    def _chosen_row(self):
+        self._enable()
+        r = self._row()
+        if r and _saving_sets(r) and self.touch \
+                and (r.info or r.xmp) and not self.filling \
+                and not (self.doc.locked or self.doc.state.dates_set):
+            self.status.emit("Saving sets this date to now. A date that you type here stays, and "
+                             "the Save menu can turn this off.", "hint")
 
     def _enable(self):
         r = self._row()
@@ -370,16 +454,16 @@ class MetadataView(QStackedWidget):
             return
         if text and _is_date(r):
             try:
-                text = dates.read(text, old or r.info or r.xmp or "")
+                text = dates.read(text, old or r.info or r.xmp or "", _day_first())
             except dates.BadDate as exc:
                 typed, key = it.text(col), r.key
                 self.reload()
                 self.message.say(str(exc), "error")
                 QTimer.singleShot(0, lambda: self._again(key, col, typed))
                 return
-        store = "both" if self.both.isChecked() and r.info_key and r.xmp_name else \
-            {1: "info", 2: "xmp"}[col]
-        self._do(M.set_field, r, text, store)
+        place = {1: "info", 2: "xmp"}[col]
+        both = self.both.isChecked() and r.info_key and r.xmp_name
+        self._do(M.set_field, r, text, "both" if both else place, "", place)
 
     def _again(self, key, col, typed):
         """Go on from what was typed, so a slip does not cost the whole entry."""
@@ -392,6 +476,8 @@ class MetadataView(QStackedWidget):
                     ed = self.table.viewport().findChild(QLineEdit)
                     if ed:
                         ed.setText(typed)
+                        ed.setProperty("bad", True)
+                        restyle(ed)
                     return
 
     def remove_field(self):
@@ -420,14 +506,40 @@ class MetadataView(QStackedWidget):
         ok = box.addButton("Add field", QDialogButtonBox.ButtonRole.AcceptRole)
         ok.setProperty("kind", "primary")
         ok.setEnabled(False)
-        name.textChanged.connect(lambda t: ok.setEnabled(bool(t.strip())))
-        box.accepted.connect(d.accept)
+        said = Message()
+        v.addWidget(said)
+
+        def look(_=None):
+            r = M.named(self.doc, name.text())
+            there = r is not None and (r.info is not None or r.xmp is not None)
+            ok.setEnabled(bool(name.text().strip()) and not there)
+            said.say(f"This file already has the field {field_name(r.label)}. Change its value in "
+                     "the list." if there else "", "warn")
+
+        def add():
+            n, text = name.text().strip(), value.text()
+            r = M.named(self.doc, n)
+            try:
+                if r and text and _is_date(r):
+                    text = dates.read(text, "", _day_first())
+                if may_change(d, self.doc):
+                    M.add_field(self.doc, n, text)
+                    d.accept()
+            except (dates.BadDate, *ERRORS) as exc:
+                said.say(_why(exc), "error")
+        name.textChanged.connect(look)
+        box.accepted.connect(add)
         box.rejected.connect(d.reject)
         v.addWidget(box)
         if d.exec():
-            n = name.text().strip()
-            self._do(M.change, *(({}, {n: value.text()}) if ":" in n else ({n: value.text()}, {})),
-                     f"Add {n}")
+            r = M.named(self.doc, name.text())
+            self.reload()
+            for it in self.table.findItems("*", Qt.MatchFlag.MatchWildcard
+                                           | Qt.MatchFlag.MatchRecursive):
+                if r and it.data(0, ROLE) == r.key:
+                    self.table.setCurrentItem(it)
+            self.table.setFocus()
+            self.changed.emit()
 
     # -- importing
 
@@ -467,8 +579,13 @@ class MetadataView(QStackedWidget):
         v.addLayout(row(self.tally, None, button("Cancel", slot=lambda: self.setCurrentIndex(0)), self.go))
         return w
 
+    def _folder(self) -> str:
+        """Where a file is most likely to be looked for: beside the one that is open."""
+        return str(self.doc.path.parent) if self.doc.path else ""
+
     def choose_source(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Import metadata from", "", PDFS)
+        path, _ = QFileDialog.getOpenFileName(self, "Import metadata from",
+                                              self._folder(), PDFS)
         if path:
             self.load_source(path)
 
@@ -490,10 +607,12 @@ class MetadataView(QStackedWidget):
 
     def _plan(self, title, text, nothing, rule):
         """Show what taking over the source's fields would do, before anything is changed."""
-        self.plan = {i.row.key: i for i in M.import_plan(M.read(self.doc), self.source)[:MOST_ROWS]}
-        if not any(i.differs for i in self.plan.values()):
+        plan = {i.row.key: i for i in M.import_plan(M.read(self.doc), self.source)[:MOST_ROWS]}
+        if not any(i.differs for i in plan.values()):
+            self.setCurrentIndex(0)
             self.message.say(nothing, "ok")
             return
+        self.plan, self.planned = plan, (title, text, nothing)
         self.import_title.setText(title)
         self.import_text.setText(text)
         self.filling = True
@@ -564,8 +683,7 @@ class MetadataView(QStackedWidget):
                 new += "   XMP: removed"
             elif new and i.old_info is not None and i.row.info is None:
                 new += "   Document information: removed"
-            it.setText(2, new if on or not i.differs else f"Not copied: {new}" if new
-                       else "Not removed")
+            it.setText(2, new if on or not i.differs else f"Not copied: {new}" if new else "Kept")
             it.setData(2, ROLE + 1, "Removed" if on and now else "Not set")
             it.setToolTip(2, tip(it.text(2)))
             it.setForeground(2, QColor(theme.c["ok" if on and i.differs else "muted"]))
@@ -615,7 +733,8 @@ class MetadataView(QStackedWidget):
         m.addAction("Save these fields as a template…", self.save_template)
 
     def apply_template(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Open template", "", "Templates (*.json)")
+        path, _ = QFileDialog.getOpenFileName(self, "Open template", self._folder(),
+                                              "Templates (*.json)")
         if path:
             self.load_template(path)
 
@@ -630,13 +749,16 @@ class MetadataView(QStackedWidget):
             self.message.say(_why(exc), "error")
             return
         self._remember(path)
-        self._plan(f"Apply {Path(path).stem}", "Ticked values are taken from the template. Fields "
-                   "that say which document this is, or claim a standard, start without a tick.",
+        self._plan(f"Apply {Path(path).stem}", "Ticked values are taken from the template. Dates, "
+                   "and fields that say which document this is or claim a standard, start without "
+                   "a tick.",
                    f"This file already has everything in {Path(path).stem}.",
-                   lambda i: i.differs and i.row.group not in M.GROUP_NOTES)
+                   lambda i: i.differs and i.row.group not in M.GROUP_NOTES
+                   and not _is_date(i.row))
 
     def save_template(self):
-        path, _ = QFileDialog.getSaveFileName(self, "Save template", "metadata.json",
+        path, _ = QFileDialog.getSaveFileName(self, "Save template",
+                                              str(Path(self._folder(), "metadata.json")),
                                               "Templates (*.json)")
         if path:
             self._remember(path)
@@ -646,11 +768,14 @@ class MetadataView(QStackedWidget):
             except OSError as exc:
                 self.message.say(f"The template was not saved. {reason(exc)}", "error")
                 return
-            self.message.say(f"Saved {Path(path).name}. It is now in the Templates menu.", "ok")
+            self.message.say(f"Saved {Path(path).name}. It is now in the Templates menu. What "
+                             "identifies this document, such as its ID and number of pages, is not "
+                             "in it.", "ok")
 
     def export(self):
         base = self.doc.path.stem if self.doc.path else "metadata"
-        path, _ = QFileDialog.getSaveFileName(self, "Export metadata", f"{base} metadata.csv",
+        path, _ = QFileDialog.getSaveFileName(self, "Export metadata",
+                                              str(Path(self._folder(), f"{base} metadata.csv")),
                                               "Table (*.csv);;XMP (*.xmp)")
         if path:
             self.export_to(path)
@@ -684,9 +809,10 @@ class MetadataView(QStackedWidget):
                  if self.doc.signatures() else "")
         ask = QMessageBox(QMessageBox.Icon.NoIcon, "Remove all metadata",
                           "Save a cleaned copy?\n\nIt will have no document information, XMP, camera "
-                          "data, attachments, scripts or earlier revisions. Page content and comments "
-                          "stay, but the file is rebuilt, so its internal structure changes. The "
-                          "file you have open is not touched." + extra, parent=self)
+                          "data, attachments, scripts, earlier revisions or file ID. The pages, "
+                          "bookmarks and comments stay, but the file is rebuilt, so its internal "
+                          "structure changes. The file you have open is not touched." + extra,
+                          parent=self)
         ok = ask.addButton("Save cleaned copy…", QMessageBox.ButtonRole.AcceptRole)
         ask.addButton(QMessageBox.StandardButton.Cancel)
         ask.exec()

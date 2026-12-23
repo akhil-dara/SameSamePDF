@@ -174,3 +174,24 @@ def test_invisible_text_on_the_same_visible_text():
     doc = Document(out.getvalue())
     doc.edit_text(0, 0, "Statement for April (page one)")
     assert (ink(doc.output()) != ink(out.getvalue())).any()
+
+
+def test_the_style_of_drawn_letters_is_left_alone():
+    """Their look does not come from a font, so another font would change nothing or half of it."""
+    doc = Document(SAMPLE)
+    line = line_of(doc, "24 September 2024")
+    seen = [c for c in line.chars if c.text.strip()]
+    assert set(seen) <= doc.thickened(0) and not doc.pictured(0)
+    before = doc.data
+    for how in ({"bold": True}, {"bold": False}, {"italic": True}):
+        assert "drawn" in doc.can_style(0, line.index, 0, 2, **how)
+        with pytest.raises(EditError, match="drawn"):
+            doc.style_text(0, line.index, 0, 2, **how)
+    assert doc.data == before and not doc.undo_stack
+    plain = Document(standard())
+    assert not plain.thickened(0) and not plain.pictured(0)
+
+
+def test_only_lines_without_a_drawing_are_pictures():
+    doc = Document(scanned())
+    assert doc.pictured(0) == {0} and not doc.thickened(0)

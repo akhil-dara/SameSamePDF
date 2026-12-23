@@ -6,7 +6,7 @@ import unicodedata
 from pathlib import Path
 
 from PySide6.QtCore import QRectF, QSize, Qt, QTimer
-from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPen
+from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
     QFileDialog,
     QGridLayout,
@@ -27,7 +27,20 @@ from ..rawpdf import DamagedPdf
 from . import theme
 from .canvas import to_pixmap
 from .metadata_view import field_name, group_item, tree
-from .widgets import HTML, Message, Rich, button, label, marked, reason, row, shorten, some, tip
+from .widgets import (
+    HTML,
+    Message,
+    Rich,
+    button,
+    label,
+    marked,
+    opens,
+    reason,
+    row,
+    shorten,
+    some,
+    tip,
+)
 
 ROLE = Qt.ItemDataRole.UserRole
 
@@ -39,6 +52,7 @@ class Compare(QWidget):
         super().__init__()
         self.old = self.new = self.focus_box = None
         self.page, self.boxes, self.cache = 0, {}, {}
+        self.lines, self.around = [], None      # the changed lines of this page
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.setMinimumSize(QSize(260, 240))
         self.setAccessibleName("Page before and after")
@@ -52,6 +66,8 @@ class Compare(QWidget):
 
     def set_page(self, i, box=None):
         self.page, self.focus_box, self.cache = i, box, {}
+        self.lines = _merged(self.boxes.get(i, []))
+        self.around = box and _together(box, self.lines)
         self.update()
 
     def resizeEvent(self, _):
@@ -79,12 +95,13 @@ class Compare(QWidget):
         p.setPen(QColor(theme.c["text"]))
         p.drawText(area, Qt.AlignmentFlag.AlignCenter, name)
 
-    def _outline(self, p, page, s, x, y):
+    def _outline(self, p, k, page, s, x, y):
         p.setPen(QPen(QColor(theme.LIGHT["accent"]), 1.5))
         p.setBrush(Qt.BrushStyle.NoBrush)
-        for box in _merged(self.boxes.get(self.page, [])):
-            a, b, c, d = (v / 8 * s for v in render.to_device(page, box, 8))
-            p.drawRect(QRectF(x + a - 3, y + b - 3, c - a + 6, d - b + 6))
+        if ("frames", k) not in self.cache:
+            self.cache["frames", k] = _frames([[v / 8 * s for v in render.to_device(page, box, 8)]
+                                               for box in self.lines])
+        p.drawPath(self.cache["frames", k].translated(x, y))
 
     def _whole(self, p, k, page, name):
         half = self.width() / 2
@@ -98,11 +115,12 @@ class Compare(QWidget):
         x, y = half * k + (half - w * s) / 2, 36 + (self.height() - 48 - h * s) / 2
         self._title(p, QRectF(half * k, y - 28, half, 22), name)
         p.drawPixmap(round(x), round(y), self._picture(k, page, s))
-        self._outline(p, page, s, round(x), round(y))
+        self._outline(p, k, page, s, round(x), round(y))
 
     def _closer(self, p, k, page, name):
         """The surroundings of one line, before above after, large enough to read."""
         a, b, c, d = (v / 8 for v in render.to_device(page, self.focus_box, 8))
+        a, _, c, _ = (v / 8 for v in render.to_device(page, self.around, 8))
         wide, half = self.width() - 32, self.height() / 2
         s = max(0.4, min(3.0, wide / max(c - a + 24, 160)))
         area = QRectF(16, half * k + 34, wide, half - 46)
@@ -115,7 +133,7 @@ class Compare(QWidget):
         p.setClipRect(area)
         p.fillRect(area, QColor("white"))
         p.drawPixmap(round(x), round(y), self._picture(k, page, s))
-        self._outline(p, page, s, round(x), round(y))
+        self._outline(p, k, page, s, round(x), round(y))
         # The page goes on above and below, so its lines fade out instead of being cut through.
         for edge, inner, more in ((area.top(), area.top() + 14, y < area.top() - 1),
                                   (area.bottom(), area.bottom() - 14,
@@ -172,7 +190,7 @@ class CheckView(QWidget):
         menu = QMenu(self.with_btn)
         self.first = menu.addAction("The file as it was opened", lambda: self.compare_with(None))
         menu.addAction("Another PDF…", self.choose_other)
-        self.with_btn.setMenu(menu)
+        opens(self.with_btn, menu)
         self.report_btn = button("Save report…", icon="template", slot=self.save_report,
                                  tip="A page listing every difference, to keep or send")
         v.addLayout(row(self.title, None, self.with_btn, self.report_btn))
@@ -502,6 +520,26 @@ def _line_of(lines, before: str, after: str, boxes: list):
         if shared > 0.5 * min(len(text), len(new)) and (best is None or score > best[0]):
             best = score, ln
     return best and best[1]
+
+
+def _frames(boxes: list) -> QPainterPath:
+    """Frames around boxes. Those of lines that nearly touch become one, clear of their text."""
+    path = QPainterPath()
+    path.setFillRule(Qt.FillRule.WindingFill)
+    for a, b, c, d in boxes:
+        path.addRect(QRectF(a - 3, b - 3, c - a + 6, d - b + 6))
+    return path.simplified()
+
+
+def _together(box: tuple, boxes: list) -> tuple:
+    """A line's box, extended to the changed lines right above and below it."""
+    near, most = box, 0.5 * (box[3] - box[1])
+    for order in (sorted(boxes, key=lambda b: -b[3]), sorted(boxes, key=lambda b: b[1])):
+        for b in order:             # first those further and further down, then those up
+            if max(b[1] - near[3], near[1] - b[3]) < most and b[0] <= near[2] and near[0] <= b[2]:
+                near = (min(near[0], b[0]), min(near[1], b[1]),
+                        max(near[2], b[2]), max(near[3], b[3]))
+    return near
 
 
 def _merged(boxes: list) -> list:

@@ -1,7 +1,9 @@
 """Main window."""
 from __future__ import annotations
 
+import os
 import sys
+import time
 import traceback
 from pathlib import Path
 
@@ -25,7 +27,21 @@ from PySide6.QtWidgets import (
 
 from .. import __version__
 from . import theme
-from .widgets import Elided, Message, button, label, plain_box, reason, recolor, row, tip, tool
+from .keeper import Keeper
+from .widgets import (
+    Elided,
+    Message,
+    announce,
+    button,
+    label,
+    plain_box,
+    reason,
+    recolor,
+    row,
+    some,
+    tip,
+    tool,
+)
 
 PDFS = "PDF files (*.pdf)"
 
@@ -54,6 +70,11 @@ class Start(QWidget):
         v.addWidget(label("You can also drop a file anywhere in this window.", "muted"))
         self.message = Message()
         v.addWidget(self.message)
+        self.kept = QWidget()
+        self.kept.setLayout(QVBoxLayout())
+        self.kept.layout().setContentsMargins(0, 16, 0, 0)
+        self.kept.layout().setSpacing(6)
+        v.addWidget(self.kept)
         v.addSpacing(16)
         self.recent_title = label("Recent files", "heading")
         v.addWidget(self.recent_title)
@@ -65,18 +86,50 @@ class Start(QWidget):
         outer.addWidget(label(f"SameSamePDF {__version__}", "muted"), 0,
                         Qt.AlignmentFlag.AlignHCenter)
 
+    def show_kept(self, notes):
+        """Offer the unsaved changes that closed sessions have left."""
+        lay = self.kept.layout()
+        while lay.count():
+            lay.takeAt(0).widget().deleteLater()
+        self.kept.setVisible(bool(notes))
+        if notes:
+            lay.addWidget(label("Unsaved changes", "heading"))
+            lay.addWidget(label("The program closed before these were saved.", "muted"))
+        for note in notes[:4]:
+            name, line = Elided("", Qt.TextElideMode.ElideMiddle, 60), QWidget()
+            name.setText(f"{note.path.name}, {moment(note.when)}")
+            name.setToolTip(tip(str(note.path)))
+            yes, no = button("Restore"), button("Delete…", "link")
+            for b, what, slot in ((yes, "Restore", self.window_.restore),
+                                  (no, "Delete", self.window_.forget)):
+                b.setAccessibleName(f"{what} the changes to {note.path.name}")
+                b.clicked.connect(lambda _=False, slot=slot, note=note: slot(note))
+            line.setLayout(row(name, yes, no))
+            line.layout().setStretch(0, 1)
+            lay.addWidget(line)
+
     def refresh(self, paths):
         while self.recent.count():
             self.recent.takeAt(0).widget().deleteLater()
-        paths = [p for p in paths if Path(p).exists()][:6]
-        self.recent_title.setVisible(bool(paths))
-        names = [Path(p).name for p in paths]
-        for p in paths:
-            name = Path(p).name
-            if names.count(name) > 1:
-                name += f"  in {Path(p).parent.name}"
-            self.recent.addWidget(button(name.replace("&", "&&"), "recent", tip=tip(p),
+        files = named(paths[:6])
+        self.recent_title.setVisible(bool(files))
+        for name, p in files:
+            self.recent.addWidget(button(name, "recent", tip=tip(p),
                                          slot=lambda p=p: self.window_.open(p)))
+
+
+def named(paths) -> list[tuple[str, str]]:
+    """(name for a button or a menu, path), with the folder where two files have one name."""
+    names = [Path(p).name for p in paths]
+    return [((n if names.count(n) < 2 else f"{n}  in {Path(p).parent.name}").replace("&", "&&"), p)
+            for n, p in zip(names, paths)]
+
+
+def moment(when: float) -> str:
+    t = time.localtime(when)
+    if t[:3] == time.localtime()[:3]:
+        return time.strftime("today at %H:%M", t)
+    return f"{t.tm_mday} {time.strftime('%B %Y at %H:%M', t)}"
 
 
 TITLE_BAR = 40      # room for the title bar and the edge of the window
@@ -108,6 +161,7 @@ class Window(QMainWindow):
         self.fault = ""
         self.settings = settings or app_settings()
         self.doc, self.level = None, ""
+        self.keeper = Keeper(Path(self.settings.fileName()).with_name("unsaved"), self)
         self.setWindowTitle("SameSamePDF")
         self.setWindowIcon(app_icon())
         self.setAcceptDrops(True)
@@ -146,6 +200,7 @@ class Window(QMainWindow):
         foot.hide()
         self._shortcuts()
         self.start.refresh(self._recent())
+        self.start.show_kept(self.keeper.left())
         self.start.open_btn.setFocus()
         self._update()
         QApplication.instance().styleHints().colorSchemeChanged.connect(self._theme)
@@ -163,6 +218,7 @@ class Window(QMainWindow):
         for w in (self.edit, self.meta):
             w.changed.connect(self._changed)
             w.status.connect(self.say)
+        self._mode_changed()
         self.edit.metadataWanted.connect(lambda: self.show_tab(2))
         self.edit.field.textEdited.connect(lambda _: self._update_save())
         self.edit.settled.connect(self._update_save)
@@ -182,9 +238,14 @@ class Window(QMainWindow):
         self.name = Elided("heading", Qt.TextElideMode.ElideMiddle, 60)
         self.dot = label("", "muted")
         left = QWidget()
-        left.setLayout(row(tool("open", "Open", "Open a PDF (Ctrl+O)", self.choose), self.name,
-                           self.dot, None))
-        left.layout().setStretch(3, 1)
+        self.open_more = tool("down", "Recent files", "Open a recent file")
+        self.open_more.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.recent_menu = QMenu(self.open_more)
+        self.recent_menu.aboutToShow.connect(self._fill_recent)
+        self.open_more.setMenu(self.recent_menu)
+        left.setLayout(row(tool("open", "Open", "Open a PDF (Ctrl+O)", self.choose),
+                           self.open_more, self.name, self.dot, None, spacing=4))
+        left.layout().setStretch(4, 1)
         lay.addWidget(left, 1)
         self.tabs = QButtonGroup(self)
         for i, (name, about) in enumerate((("Edit", "Change text on the page"),
@@ -247,9 +308,23 @@ class Window(QMainWindow):
 
     # -- state
 
-    def _recent(self) -> list:
+    def _opened(self) -> list:
+        """Files opened last, also those on a drive that is not connected now."""
         v = self.settings.value("recent", [])
         return [v] if isinstance(v, str) else list(v or [])
+
+    def _recent(self) -> list:
+        """Files opened last that are there. Asking a server that is gone takes too long."""
+        return [p for p in self._opened() if p.startswith(("\\\\", "//")) or Path(p).exists()]
+
+    def _others(self) -> list:
+        """The recent files except the one that is open."""
+        return [p for p in self._recent() if not self.doc or Path(p) != self.doc.path]
+
+    def _fill_recent(self):
+        self.recent_menu.clear()
+        for name, p in named(self._others()[:8]):
+            self.recent_menu.addAction(name, lambda p=p: self.open(p)).setToolTip(p)
 
     def unexpected(self, kind, exc, trace):
         """A fault in this program: say so, since the packaged app has no console to show it."""
@@ -280,6 +355,7 @@ class Window(QMainWindow):
         self.status_icon.setVisible(bool(name))
         self.status.setText(text)
         self.status.setToolTip("")
+        announce(self.status, text, role)
         self.level = role
         self.said.stop()
         if text and role in ("ok", "muted", "hint"):
@@ -292,10 +368,12 @@ class Window(QMainWindow):
 
     def _update(self):
         d = self.doc
+        self.keeper.follow(d)
         for b in self.tabs.buttons():
             b.setVisible(bool(d))
         for b in (self.undo_btn, self.redo_btn, self.save_btn, self.save_more):
             b.setVisible(bool(d))
+        self.open_more.setVisible(bool(d) and self.open_more.isEnabled())
         dirty = bool(d and d.modified)
         self._update_save()
         self.undo_btn.setEnabled(bool(d and d.undo_stack))
@@ -322,8 +400,11 @@ class Window(QMainWindow):
     def _mode_changed(self):
         if self.check:
             self.check.mode, self.check.touch = self.mode, self.touch.isChecked()
+            self.meta.touch = self.touch.isChecked()
             if self.stack.currentWidget() is self.check:
                 self.check.run()
+            elif self.stack.currentWidget() is self.meta:
+                self.meta.reload()
 
     @property
     def mode(self) -> str:
@@ -334,6 +415,7 @@ class Window(QMainWindow):
             return
         if self.edit.canvas.active and not self.edit.finish():
             self.tabs.button(1).setChecked(True)
+            self.say("Finish this line first: change it, or press Esc to put it back.", "hint")
             return
         self.tabs.button(i).setChecked(True)
         if i != self.stack.currentIndex():
@@ -361,6 +443,17 @@ class Window(QMainWindow):
     def open(self, path):
         if not self._may_leave():
             return
+        path = os.path.abspath(path)
+        for note in [n for n in self.keeper.left() if n.path == Path(path)]:
+            how = self._ask("Unsaved changes", f"Your changes to {note.path.name} from "
+                            f"{moment(note.when)} were not saved, because the program closed. "
+                            "Do you want them back?", "Restore them", "Delete them")
+            if how == 1:
+                self.keeper.discard(note)
+                continue
+            if how == 0:
+                self.restore(note)
+            return
         from ..document import Document, ReadOnly
         from ..rawpdf import DamagedPdf
         before = self.doc
@@ -385,12 +478,58 @@ class Window(QMainWindow):
                 self.start.message.say(text, "error")
             return
         QApplication.restoreOverrideCursor()
-        recent = [str(path), *(p for p in self._recent() if p != str(path))][:8]
-        self.settings.setValue("recent", recent)
-        self.start.message.say()
+        self._opened_now(path)
         self.say("")
+
+    def _remember(self, path: str):
+        """Put a file at the top of the recent ones, whichever way its path was written."""
+        same = os.path.normcase(path)
+        recent = [path, *(p for p in self._opened()
+                          if os.path.normcase(os.path.normpath(p)) != same)][:12]
+        self.settings.setValue("recent", recent)
+        self.open_more.setEnabled(bool(self._others()))
+
+    def _opened_now(self, path: str):
+        self._remember(os.path.normpath(path))
+        self.start.message.say()
         self._update()
         self.show_tab(1)
+
+    def restore(self, note):
+        """Open a file with the unsaved changes that a closed session has left."""
+        from .. import recovery
+        before, why = self.doc, ""
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        say = self.say if self.doc else self.start.message.say
+        say(f"Bringing back your changes to {note.path.name}…", "muted")
+        self.repaint()                  # each change is made again, which can take a moment
+        try:
+            self._load_views()
+            doc = recovery.restore(note)
+            self._take(doc)
+            self.keeper.adopt(note, doc)
+        except recovery.Gone as exc:
+            why = str(exc)
+        except Exception as exc:
+            if self.doc is not before:
+                self._leave(before)
+            self._log(type(exc), exc, exc.__traceback__)
+            why = f"The changes to {note.path.name} could not be restored."
+        finally:
+            QApplication.restoreOverrideCursor()
+        if why:
+            say(why, "error")
+            return
+        self.start.message.say()
+        self._opened_now(str(note.path))
+        self.say(f"Your changes to {note.path.name} are back. They are not saved yet.", "ok")
+
+    def forget(self, note):
+        """Delete the unsaved changes that a closed session has left."""
+        if self._ask("Unsaved changes", f"Delete the unsaved changes to {note.path.name}? This "
+                     "cannot be undone.", "Keep them", "Delete them", cancel=False) == 1:
+            self.keeper.discard(note)
+            self.start.show_kept(self.keeper.left())
 
     def _take(self, doc):
         """Show a document on every screen."""
@@ -427,6 +566,12 @@ class Window(QMainWindow):
         if not path and (self.doc.locked or not self.doc.modified):
             self.say(self.doc.locked or "Nothing has changed since the file was last saved.")
             return not self.doc.locked
+        if not path and self.doc.changed_elsewhere():
+            how = self._ask("Save changes", f"{self.doc.path.name} was changed by another program "
+                            "after you opened it. Saving here replaces what that program wrote.",
+                            "Save as…", "Replace it")
+            if how != 1:
+                return self.save_as() if how == 0 else False
         from ..document import ReadOnly
         from ..metadata import MetadataError
         from ..rawpdf import DamagedPdf
@@ -439,6 +584,7 @@ class Window(QMainWindow):
             self.say(f"The file was not saved. {reason(exc)} Save as writes to another place.",
                      "error")
             return False
+        self._remember(os.path.normpath(self.doc.path))
         self._update()
         self.meta.reload()          # with the date that saving has set
         if self.stack.currentWidget() is self.check:
@@ -483,28 +629,62 @@ class Window(QMainWindow):
         self.edit.check_now()       # it may take back the edit, which is an undo too
         if not getattr(self.doc, f"{what}_stack"):
             return
+        before = self.doc.steps
         getattr(self.doc, what)()
         self.edit.reload()
         self.meta.reload()
         self._changed()
-        self.say("")
+        self._say_history("Undone" if what == "undo" else "Done again", before, self.doc.steps)
+
+    def _say_history(self, what, before, after):
+        """Say what an undo or redo was about, and go to where it shows."""
+        def key(s):
+            return s.kind, s.label, s.page, s.place, s.before, s.after
+        old, new = ({key(s): s for s in steps} for steps in (before, after))
+        steps = [s for k, s in {**old, **new}.items() if (k in old) != (k in new)]
+        pages = sorted({s.page for s in steps if s.page is not None})
+        if not steps:
+            self.say("")
+            return
+        if not pages:
+            self.say(f"{what}: {steps[-1].label}." if len(steps) == 1 else
+                     f"{what}: {len(steps)} changes to the metadata.")
+            return
+        n = sum(s.page is not None for s in steps)
+        self.say(f"{what} on page {pages[0] + 1}." if n == 1 else
+                 f"{what}: {n} changes on page{'s' * (len(pages) > 1)} "
+                 f"{some([p + 1 for p in pages])}.")
+        here = self.edit.canvas.current
+        page = here if here in pages else pages[0]
+        step = next(s for s in reversed(steps) if s.page == page)
+        if self.stack.currentWidget() is self.edit:
+            self.edit.show_step(step)
 
     def _may_leave(self) -> bool:
         if not self.doc or not (self.doc.modified or self.edit.pending):
             return True
-        ask = plain_box(QMessageBox.Icon.NoIcon, "Save changes",
-                        f"Save your changes to {self.doc.path.name}?", self)
-        save = ask.addButton("Save", QMessageBox.ButtonRole.AcceptRole)
-        drop = ask.addButton("Discard changes", QMessageBox.ButtonRole.DestructiveRole)
-        ask.addButton(QMessageBox.StandardButton.Cancel)
+        how = self._ask("Save changes", f"Save your changes to {self.doc.path.name}?",
+                        "Save", "Discard changes")
+        return self.save() if how == 0 else how == 1
+
+    def _ask(self, title, text, good, other, cancel=True) -> int:
+        """0 for the first answer, 1 for the one that gives something up, -1 for neither."""
+        ask = plain_box(QMessageBox.Icon.NoIcon, title, text, self)
+        answers = [ask.addButton(good, QMessageBox.ButtonRole.AcceptRole),
+                   ask.addButton(other, QMessageBox.ButtonRole.DestructiveRole)]
+        ask.setDefaultButton(answers[0])
+        if cancel:
+            ask.addButton(QMessageBox.StandardButton.Cancel)
+        else:
+            ask.setEscapeButton(answers[0])
         ask.exec()
-        if ask.clickedButton() is save:
-            return self.save()
-        return ask.clickedButton() is drop
+        return next((k for k, b in enumerate(answers) if b is ask.clickedButton()), -1)
 
     def closeEvent(self, e):
         e.setAccepted(self._may_leave())
         if e.isAccepted():
+            self.keeper.drop()
+            self.keeper.release()
             self.settings.setValue("window", self.saveGeometry())
             if self.edit:
                 self.edit.dismiss()

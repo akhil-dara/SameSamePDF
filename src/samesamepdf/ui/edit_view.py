@@ -42,6 +42,7 @@ from .widgets import (
     label,
     marked,
     may_change,
+    opens,
     pieces,
     row,
     shorten,
@@ -107,7 +108,7 @@ class LineBar(QFrame):
             group.addAction(a)
             a.triggered.connect(lambda _, key=key: view.set_align(key))
             self.choices[key] = a
-        self.align.setMenu(menu)
+        opens(self.align, menu)
         self.fit = label("", "muted")
         self.done = button("Done", "primary", tip="Keep this change (Enter)", slot=view.finish)
         self.cancel = tool("close", "Cancel", "Put the line back (Esc)", view.cancel)
@@ -134,7 +135,8 @@ class LineBar(QFrame):
         self.layout().activate()
         self.setFixedWidth(w)
         # Only wrapped text depends on the width. Without any, Qt answers 1 here.
-        h = max(self.layout().totalHeightForWidth(w), self.minimumSizeHint().height())
+        h = self.layout().totalHeightForWidth(w)
+        h = h if h > 1 else self.minimumSizeHint().height()
         # Judged with room for a message, so that one coming up does not send it to the top.
         need = max(h, 96) + 20
         under, over = area.height() - need - line_box.bottom(), line_box.top() - need
@@ -198,11 +200,13 @@ class EditView(QWidget):
         self.alone: set = set()     # pages that helpers could not read
         self.jump = False           # whether to go to the first match
         self.rows: list = []        # the matches that are listed
+        self.begin = 0              # how many come before them
         self.shown_at = 0.0
         self.plain: dict = {}       # page -> its text without spaces, to skip pages quickly
         self.helpers: Helpers | None = None
         self.rest_timer = QTimer(self, singleShot=True, interval=60_000, timeout=self._rest)
         self.entries: dict = {}     # changes -> how they are listed
+        self.clashes: dict = {}     # what a line ran into when it was kept, see _clash
         self.newest = None          # the row to scroll to once it has a place
         c = self.canvas
         c.linePressed.connect(self._press)
@@ -210,9 +214,7 @@ class EditView(QWidget):
         c.emptyPressed.connect(self.finish)
         c.menuRequested.connect(self._menu)
         c.startRequested.connect(self._start)
-        c.typedNowhere.connect(lambda: self.status.emit(
-            "No line is selected. Click a line, or press Enter to go to one."
-            if self.canvas.in_rows(self.canvas.current) else self._nothing_here(), "hint"))
+        c.typedNowhere.connect(self._typed_nowhere)
         c.boxPressed.connect(lambda kind: self.status.emit(BOXES[kind], "hint"))
         c.placed.connect(self._place_bar)
         c.pageChanged.connect(self._page_changed)
@@ -227,7 +229,8 @@ class EditView(QWidget):
         f.moveWords.connect(lambda: self.flow() if self.bar.flow.isVisibleTo(self.bar) else
                             self.finish())
         f.alignMenu.connect(self.bar.align.showMenu)
-        for keys, slot in (("Ctrl+F", self.focus_find), ("F3", self.find_next),
+        for keys, slot in (("Ctrl+F", self.focus_find), ("Ctrl+H", self.focus_replace),
+                           ("F3", self.find_next),
                            ("Shift+F3", lambda: self.find_next(-1)),
                            ("Ctrl+G", self.focus_page),
                            ("Ctrl+B", lambda: self.style_text("bold")),
@@ -318,7 +321,8 @@ class EditView(QWidget):
         self.changes.verticalScrollBar().rangeChanged.connect(self._show_newest)
         self.changes.itemClicked.connect(self._go_to_change)
         self.changes.itemActivated.connect(self._go_to_change)
-        self.changes.currentRowChanged.connect(self._can_take_back)
+        self.changes.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
+        self.changes.itemSelectionChanged.connect(self._can_take_back)
         QShortcut(QKeySequence("Del"), self.changes, self.take_back,
                   context=Qt.ShortcutContext.WidgetShortcut)
         v.addWidget(self.changes, 1)
@@ -327,10 +331,17 @@ class EditView(QWidget):
         v.addStretch(0)
 
         c = self.canvas
-        self.zoom_label = label("100%")
-        self.zoom_label.setMinimumWidth(38)
-        self.zoom_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        c.zoomChanged.connect(lambda z: self.zoom_label.setText(f"{z * 100:.0f}%"))
+        self.zoom_btn = button("100%", "link", tip="Choose a zoom")
+        self.zoom_btn.setAccessibleName("Zoom")
+        self.zoom_btn.setMinimumWidth(50)
+        self.zoom_menu = QMenu(self.zoom_btn)
+        self.zoom_menu.addAction("Fit page width\tCtrl+0", lambda: c.set_zoom(None))
+        self.zoom_menu.addAction("Fit whole page", lambda: c.set_zoom("page"))
+        self.zoom_menu.addSeparator()
+        for n in (50, 75, 100, 125, 150, 200, 400):
+            self.zoom_menu.addAction(f"{n}%", lambda n=n: c.set_zoom(n / 100))
+        self.zoom_btn.setMenu(self.zoom_menu)
+        c.zoomChanged.connect(lambda z: self.zoom_btn.setText(f"{z * 100:.0f}%"))
         foot = QWidget(objectName="foot")
         fl = QHBoxLayout(foot)
         fl.setContentsMargins(10, 6, 6, 6)
@@ -341,6 +352,7 @@ class EditView(QWidget):
         self.page_box.setFixedWidth(46)
         self.page_box.setAlignment(Qt.AlignmentFlag.AlignRight)
         self.page_box.returnPressed.connect(self._go_to_page)
+        self.page_box.installEventFilter(self)
         self.page_label = label("", "muted")
         self.old_btn = tool("eye", "Show the original", "Hold to see the original page (hold F8)")
         self.old_btn.pressed.connect(lambda: c.show_original(True))
@@ -351,7 +363,7 @@ class EditView(QWidget):
         fl.addWidget(self.old_btn)
         fl.addWidget(tool("minus", "Zoom out", "Zoom out (Ctrl+-)",
                           lambda: c.set_zoom(c.zoom / 1.2)))
-        fl.addWidget(self.zoom_label)
+        fl.addWidget(self.zoom_btn)
         fl.addWidget(tool("plus", "Zoom in", "Zoom in (Ctrl++)", lambda: c.set_zoom(c.zoom * 1.2)))
         fl.addWidget(tool("fit", "Fit page width", "Fit page width (Ctrl+0)",
                           lambda: c.set_zoom(None)))
@@ -369,7 +381,7 @@ class EditView(QWidget):
         self.unchecked = self.checking = self.last = self.at = None
         self._deselect()
         self.canvas.set_document(doc)
-        self.prepared, self.plain = set(), {}
+        self.prepared, self.plain, self.clashes = set(), {}, {}
         QTimer.singleShot(300, lambda: self._prepare(0) if self.doc is doc else None)
         self._thumbs()
         self.find_field.clear()
@@ -400,7 +412,7 @@ class EditView(QWidget):
             "These pages are pictures, probably scans. You can search their text, but this version "
             "cannot change it. Metadata can be edited." if empty and scan else
             "No text was found on these pages. They are probably scanned images, which this "
-            "version cannot edit." if empty else
+            "version cannot edit. Metadata can be edited." if empty else
             "Click any text on the page and type. It keeps its font, size, colour and place. "
             "Every change is listed here.")
         self._page_changed(0)
@@ -412,11 +424,12 @@ class EditView(QWidget):
 
     def _room(self):
         """The page comes first: in a narrow window the thumbnails give way."""
-        self.thumbs.setVisible(bool(self.doc) and self.doc.page_count > 1 and self.width() > 900)
         wide = self.width() > 1000
+        self.thumbs.setVisible(wide and bool(self.doc) and self.doc.page_count > 1)
         self.side.setFixedWidth(312 if wide else 288)
-        # In a low window the search needs the height; the list of changes comes back after it.
-        self.ledger.setVisible(self.height() > 560 or not self.finder.isVisibleTo(self))
+        # In a low window a list of matches needs the height; the changes come back after it.
+        self.ledger.setVisible(self.height() > 560 or not self.finder.isVisibleTo(self)
+                               or not self.results.isVisibleTo(self))
 
     def _prepare(self, page):
         """Look up the page's fonts in the background, before a new letter needs them."""
@@ -510,9 +523,22 @@ class EditView(QWidget):
         self.canvas.setFocus()
 
     def eventFilter(self, w, e):
-        """Keys that leave the search or go back in it."""
+        """Keys that leave the search or go back in it, and undo where there is no typing to undo."""
         if e.type() == QEvent.Type.FocusIn and w is self.find_field:
             self._call_helpers()        # they are ready by the time there is a word to look for
+        if e.type() == QEvent.Type.ShortcutOverride and w in (
+                self.find_field, self.with_field, self.page_box):
+            typed = w is not self.page_box
+            if e.matches(QKeySequence.StandardKey.Undo) and not (typed and w.isUndoAvailable()) \
+                    or e.matches(QKeySequence.StandardKey.Redo) \
+                    and not (typed and w.isRedoAvailable()):
+                e.ignore()              # then it is for the document
+                return True
+        if e.type() == QEvent.Type.KeyPress and w is self.page_box \
+                and e.key() == Qt.Key.Key_Escape:
+            self.page_box.setText(str(self.canvas.current + 1))
+            self.canvas.setFocus()
+            return True
         if e.type() == QEvent.Type.KeyPress and w in (self.find_field, self.with_field):
             if e.key() == Qt.Key.Key_Escape:
                 self.canvas.setFocus()      # Enter then edits at the match
@@ -552,6 +578,14 @@ class EditView(QWidget):
         if self.canvas.active != (page, index):
             old = self.doc.page_text(page).lines[index]
             if self.canvas.active and not self.finish():
+                # What is typed next was meant for the other line, so it must not go into this one.
+                self.canvas._reveal(*self.canvas.active)
+                more = self.bar.flow.isVisibleTo(self.bar)
+                self._say(f"Finish this line first, or press Esc to put it back. "
+                          f"{self.message.text()}", "error")
+                self.bar.flow.setVisible(more)
+                self._place_bar()
+                self.canvas.setFocus()
                 return
             index = self._same(page, old)
             self.select(page, index, at)
@@ -595,6 +629,14 @@ class EditView(QWidget):
             self.select(page, next((i for i in rows if seen(page, i)), rows[0]), 0)
         else:
             self.status.emit(self._nothing_here(), "hint")
+
+    def _typed_nowhere(self):
+        said = "No line is selected. Click a line, or press Enter to go to one."
+        if self.canvas.active:
+            said = "Finish the marked line first: click it to go on, or press Esc to put it back."
+        elif not self.canvas.in_rows(self.canvas.current):
+            said = self._nothing_here()
+        self.status.emit(said, "hint")
 
     def _nothing_here(self) -> str:
         """Why no line of this page can be selected."""
@@ -734,11 +776,30 @@ class EditView(QWidget):
         return a, b
 
     def _faces(self) -> list:
-        """(bold, italic) of every letter the style buttons would change."""
+        """(bold, italic) of every letter the style buttons would change, as they look."""
         line, (a, b), pos, out = self.canvas.line(), self._range(), 0, []
+        page, index = self.canvas.active
+        looks = {}
+        if thick := self.doc.thickened(page):
+            # The page is read again with every change, so letters are known by their place.
+            chars, last, fresh = self.doc.page_text(page).lines[index].chars, None, []
+            own = set(chars)
+            thick = {(c.text, round(c.x0, 1)) for c in chars if c in thick}
+            for c in line.chars:
+                known = c if c in own else c.was
+                if c.text.isspace():
+                    continue
+                if known is None:       # a new letter looks like the one beside it
+                    fresh.append(c)
+                    continue
+                last = looks[c] = (known.text, round(known.x0, 1)) in thick
+                looks.update(dict.fromkeys(fresh, last))
+                fresh = []
+            looks.update(dict.fromkeys(fresh, bool(last)))
         for c in line.chars:
             if c.op and a < pos + len(c.text) and pos < b and not c.text.isspace():
-                out.append(c.op.font.style[1:])
+                bold, italic = c.op.font.style[1:]
+                out.append((bold or looks.get(c, False), italic))
             pos += len(c.text)
         return out
 
@@ -823,7 +884,7 @@ class EditView(QWidget):
         if found:
             used, room, _ = found
             percent = round(100 * used / room) if room > 0 else 100
-            self.bar.fit.setText(f"Width {percent}%")
+            self.bar.fit.setText(f"Line {percent}% full")
             self.bar.fit.setToolTip(f"The line takes up {percent}% of the width of its paragraph")
 
     def _original(self) -> str:
@@ -856,6 +917,7 @@ class EditView(QWidget):
         else:
             self.canvas.set_draft(self.field.text(), *self._without(exc))
             self._caret()
+            self.bar.fits = False       # what it showed was the width of the text before
             self._say(str(exc), "error")
         self.field.setFocus()
 
@@ -917,9 +979,12 @@ class EditView(QWidget):
                          if result.align == "width" else
                          "This line is now wider than its paragraph."]
             if into:
+                notes = [n for n in notes if not n.startswith("The line now runs into")]
                 notes = [*notes, f"It runs into “{shorten(into.text.strip(), 24)}”."
                          if wide else f"This now runs into “{shorten(into.text.strip(), 24)}”. "
                                       "Shorten it."]
+            elif flow.crosses(self.doc, self.doc.page_text(page), result.line, index):
+                notes = [*notes, "This now crosses the border beside it. Shorten it."]
             warn = [n for n in notes if not n.startswith("Added")]
             self._say(" ".join(notes), "warn" if warn else "ok")
         if wide:
@@ -938,6 +1003,8 @@ class EditView(QWidget):
         if text == lines[index].text:
             self._deselect()
             return True
+        was = self.doc.page_text(page)
+        flow.crosses(self.doc, was, was.lines[index], index)    # finds the rules while they are there
         try:
             result = self.doc.edit_text(page, index, text, self.align)
         except ERRORS as exc:
@@ -945,8 +1012,15 @@ class EditView(QWidget):
             return False
         said = ""
         if result.line:
+            clash = ""
             if into := flow.runs_into(lines, result.line, index):
                 said = f"The line you just changed runs into “{shorten(into.text.strip(), 24)}”."
+                clash = "Runs into other text"
+            elif flow.crosses(self.doc, was, result.line, index):
+                said = "The line you just changed crosses the border beside it."
+                clash = "Crosses a border"
+            if clash and self.doc.steps:
+                self.clashes[self._clash_key(self.doc.steps[-1])] = clash
             elif result.align != "width" and flow.overflows(lines, result.line, index):
                 said = "The line you just changed is wider than its paragraph."
         self._kept(page, result.boxes, "that line", lines, shown, said)
@@ -960,7 +1034,8 @@ class EditView(QWidget):
         try:
             self.doc.edit_flow(page, index, self.field.text())
         except ERRORS as exc:
-            self._say(str(exc), "warn")
+            # Trying does not make the line itself any better than it was.
+            self._say(str(exc), "error" if self.canvas.bad else "warn")
             self.field.setFocus()
             return
         self._kept(page, self.doc.state.touched[page][seen:], "that paragraph", lines)
@@ -1053,7 +1128,9 @@ class EditView(QWidget):
         for i, s in enumerate(self.doc.steps):
             newest = by_place.setdefault(s.place or i, [])
             newest.append(s)
-        groups = list(by_place.values())
+        # A line that reads and looks as it did at first is no change any more.
+        groups = [g for g in by_place.values() if any(s.kind != "text" for s in g)
+                  or g[0].before != g[-1].after]
         # In the order of the pages, as they are read; metadata comes last.
         groups.sort(key=lambda g: (g[0].page is None, g[0].page or 0,
                                    *((p[1], -p[2], p[3]) if (p := g[0].place) else (0, 0, 0))))
@@ -1071,8 +1148,9 @@ class EditView(QWidget):
             Qt.ScrollBarPolicy.ScrollBarAlwaysOn if many else Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         known, self.entries = self.entries, {}
         for g in groups:
-            key = theme.c["ok"], *g         # the colours of the text come from the theme
-            self.entries[key] = say = known.get(key) or cache(partial(self._entry, g))
+            clash = self._clash(g[-1])
+            key = theme.c["ok"], clash, *g  # the colours of the text come from the theme
+            self.entries[key] = say = known.get(key) or cache(partial(self._entry, g, clash))
             it = Entry(say)
             self.changes.addItem(it)
             if g is newest:
@@ -1091,7 +1169,24 @@ class EditView(QWidget):
             self.changes.scrollToItem(it)
 
     @staticmethod
-    def _entry(g) -> tuple[str, str, str]:
+    def _clash_key(step) -> tuple:
+        return step.page, step.place, step.after
+
+    def _clash(self, step) -> str:
+        """What a line that was changed still runs into, if it did when it was kept."""
+        clash = self.clashes.get(self._clash_key(step), "")
+        if clash.startswith("Runs") and (index := self.doc.locate(step)) is not None:
+            lines = self.doc.page_text(step.page).lines
+            line = lines[index]
+            if not any(o is not line and o.host is not line and o.text.strip()
+                       and abs(o.angle - line.angle) < 0.01
+                       and abs(o.base - line.base) < 0.6 * line.main.height
+                       and o.x0 < line.x1 and line.x0 < o.x1 for o in lines):
+                return ""       # the other text has changed since
+        return clash
+
+    @staticmethod
+    def _entry(g, clash="") -> tuple[str, str, str]:
         """(what a screen reader says, rich text, tooltip) for the changes to one line."""
         texts = [s for s in g if s.kind == "text"]
         styles = ", ".join(dict.fromkeys(s.label for s in g if s.kind == "style"))
@@ -1111,21 +1206,38 @@ class EditView(QWidget):
             said = f"{where}: {g[0].after}"
         about = tip("\n".join(filter(None, (shorten(g[0].before, 400), "↓",
                                             shorten(texts[-1].after, 400))))) if texts else ""
+        if clash:
+            said += f". {clash}"
+            body += f'<br><span style="color:{theme.c["warn"]}">{escape(clash)}</span>'
         return said, f'<span class="muted">{escape(where)}</span><br>{body}', about
 
-    def _can_take_back(self, row=-1):
-        self.back_btn.setEnabled(row >= 0)
-        self.back_btn.setToolTip("Undo only this change and keep the others (Delete)" if row >= 0
-                                 else "Select a change in the list first")
+    def _chosen(self) -> list:
+        """The rows of the changes that are selected."""
+        return sorted(i.row() for i in self.changes.selectionModel().selectedRows())
+
+    def _can_take_back(self):
+        n = len(self._chosen())
+        self.back_btn.setEnabled(n > 0)
+        self.back_btn.setText(f"Take back {n:,}" if n > 1 else "Take back")
+        self.back_btn.setToolTip(
+            "Undo these changes and keep the others (Delete)" if n > 1 else
+            "Undo only this change and keep the others (Delete)" if n else
+            "Select a change in the list first. Ctrl or Shift selects more than one.")
 
     def _go_to_change(self, _=None):
-        i = self.changes.currentRow()
-        if i < 0 or (self.canvas.active and not self.finish()) or i >= len(self.groups):
+        rows = self._chosen()
+        if len(rows) != 1:          # more are being selected
             return
-        step = self.groups[i][0]
+        if self.canvas.active and not self.finish() or rows[0] >= len(self.groups):
+            return
+        step = self.groups[rows[0]][0]
         if step.page is None:
             self.metadataWanted.emit()
             return
+        self.show_step(step)
+
+    def show_step(self, step):
+        """Go to the line that a change was made in and mark it for a moment."""
         index = self.doc.locate(step)
         if index is None:
             self.canvas.go_to(step.page)
@@ -1133,11 +1245,12 @@ class EditView(QWidget):
             self.canvas.point_out(step.page, index)
 
     def take_back(self):
-        """Remove the selected change and keep all the others."""
-        i = self.changes.currentRow()
-        if i < 0:
+        """Remove the selected changes and keep all the others."""
+        if not (rows := self._chosen()):
             return
-        steps = self.groups[i]
+        steps = [s for i in rows for s in self.groups[i]]
+        if len(rows) == len(self.groups):
+            steps = self.doc.steps          # with those that only led back to the first text
         if self.canvas.active and not self.finish():
             return
         try:
@@ -1148,8 +1261,11 @@ class EditView(QWidget):
         self.reload()
         self.changed.emit()
         if self.groups:
-            self.changes.setCurrentRow(min(i, len(self.groups) - 1))
-        self.status.emit("Taken back. Undo brings the change back.", "ok")
+            self.changes.setCurrentRow(min(rows[0], len(self.groups) - 1))
+        else:
+            self.canvas.setFocus()          # the list is gone
+        self.status.emit("Taken back. Undo brings the change back." if len(rows) == 1 else
+                         f"{len(rows):,} changes taken back. Undo brings them back.", "ok")
 
     # -- find and replace
 
@@ -1158,6 +1274,14 @@ class EditView(QWidget):
             self.find_field.setText(self.field.selectedText())
         self.find_field.setFocus()
         self.find_field.selectAll()
+
+    def focus_replace(self):
+        """To what comes in instead, or to what to look for if there is nothing yet."""
+        if self.finder.isVisibleTo(self) and not self.field.hasSelectedText():
+            self.with_field.setFocus()
+            self.with_field.selectAll()
+        else:
+            self.focus_find()
 
     def _find_changed(self, *_):
         """A different search: wait for a pause in the typing, then look."""
@@ -1315,23 +1439,34 @@ class EditView(QWidget):
     def _flat(self) -> list:
         return [h for page in sorted(self.hits) for h in self.hits[page]]
 
-    def _first_hits(self) -> list:
-        """The matches that the list has room for."""
-        out: list = []
-        for page in sorted(self.hits):
-            if len(out) >= MOST_ROWS:
-                break
-            out += self.hits[page]
-        return out[:MOST_ROWS]
+    def _position(self) -> int:
+        """The number of the current match, or 0 if there is none."""
+        if not self.at or self.at not in (here := self.hits.get(self.at.page, [])):
+            return 0
+        return here.index(self.at) + 1 + sum(
+            len(found) for page, found in self.hits.items() if page < self.at.page)
 
     def _show_hits(self):
-        first = self._first_hits()
-        rows = [(h, self.doc.words(h.page).lines[h.line]) for h in first]
+        self._list_hits(self._position())
+        self._show_count()
+        self.shown_at = perf_counter()
+
+    def _list_hits(self, at: int):
+        """List as many matches as there is room for: the first ones, or those around number at."""
+        half = MOST_ROWS // 2
+        begin, before, listed = max(0, (max(at, 1) - 1) // half - 1) * half, 0, []
+        for page in sorted(self.hits):
+            found = self.hits[page]
+            if before + len(found) > begin:
+                listed += found[max(0, begin - before):]
+            before += len(found)
+            if len(listed) >= MOST_ROWS:
+                break
+        rows = [(h, self.doc.words(h.page).lines[h.line]) for h in listed[:MOST_ROWS]]
         if rows != self.rows:
             self.rows = rows
             self._fill_results()
-        self._show_count()
-        self.shown_at = perf_counter()
+        self.begin = begin
 
     def _fill_results(self):
         self.results.clear()
@@ -1349,12 +1484,11 @@ class EditView(QWidget):
             self.results.addItem(it)
         self.results.setVisible(len(self.rows) > 1)
         self.results.setFixedHeight(min(176, 34 * len(self.rows) + 4))
+        self._room()
 
     def _show_count(self):
-        q, n, at = self.find_field.text().strip(), sum(map(len, self.hits.values())), 0
-        if self.at and self.at in (here := self.hits.get(self.at.page, [])):
-            at = here.index(self.at) + 1 + sum(
-                len(found) for page, found in self.hits.items() if page < self.at.page)
+        q, n, at = self.find_field.text().strip(), sum(map(len, self.hits.values())), \
+            self._position()
         if not q:
             text = ""
         elif self.looking:
@@ -1372,8 +1506,10 @@ class EditView(QWidget):
         self.with_field.setEnabled(free)
         self.canvas.hits, self.canvas.hit_now = self.hits, self.at
         self.canvas.viewport().update()
-        if at and at <= self.results.count():
-            self.results.setCurrentRow(at - 1)
+        if at and not 0 < at - self.begin <= len(self.rows):
+            self._list_hits(at)
+        if at and at - self.begin <= self.results.count():
+            self.results.setCurrentRow(at - self.begin - 1)
 
     def _look_at(self, hit):
         """Go to a match without starting to edit it."""
@@ -1500,6 +1636,7 @@ class EditView(QWidget):
         text = " ".join([text, *list(said)[:3]])
         warn = failed or any(not s.startswith("Added") for s in said)
         self.find_message.say(text, "warn" if warn else "ok")
+        self.canvas.setFocus()      # the buttons are off now; undo has to work from here
         if n:
             self.status.emit("Open Check to see every replaced line and that nothing else changed.",
                              "muted")

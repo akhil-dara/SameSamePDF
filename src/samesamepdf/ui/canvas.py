@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import math
+import sys
 from collections import OrderedDict
+from functools import partial
 
 from PySide6.QtCore import QElapsedTimer, QLineF, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
@@ -154,7 +156,7 @@ class Canvas(QAbstractScrollArea):
     lineDragged = Signal(int)               # text position while selecting
     menuRequested = Signal(object)          # screen position, once the line is selected
     startRequested = Signal()               # keyboard: begin editing on this page
-    typedNowhere = Signal()                 # letters typed while no line is selected
+    typedNowhere = Signal()                 # letters typed while no line takes them
     placed = Signal()                       # the edited line moved on screen
     emptyPressed = Signal()
     boxPressed = Signal(str)                # a form box, a stamp or a scan, which cannot be edited
@@ -169,11 +171,12 @@ class Canvas(QAbstractScrollArea):
         self.setAccessibleName("Document pages")
         self.doc = self.view = None
         self.sizes, self.tops = [], []
-        self.zoom, self.fit = 1.0, True
+        self.zoom, self.fit = 1.0, "width"      # or "page", or empty for a zoom that stays
         self.cache: OrderedDict = OrderedDict()
         self.boxes: dict = {}
         self.others: dict = {}              # page -> [(kind, area)] of form boxes and stamps
         self.hover = self.active = None     # (page, line)
+        self.fault = ""                     # what went wrong the last time the page was drawn
         self.preview = None                 # (file bytes, line, area that changed)
         self.strip = None                   # the preview as drawn: (scale, top, picture)
         self.shown = QRectF()               # where the edited line was last drawn
@@ -265,8 +268,11 @@ class Canvas(QAbstractScrollArea):
     def _layout(self):
         self.old_pages.clear()
         if self.fit and self.sizes:
-            widest = max(w for w, _ in self.sizes)
-            self.zoom = max(0.2, min(2.0, (self.viewport().width() - 2 * MARGIN) / (widest * PT)))
+            w, h = (max(s) for s in zip(*self.sizes))
+            room = (self.viewport().width() - 2 * MARGIN) / (w * PT)
+            if self.fit == "page":
+                room = min(room, (self.viewport().height() - GAP) / (h * PT))
+            self.zoom = max(0.2, min(2.0, room))
         self.tops, y = [], MARGIN
         for _, h in self.sizes:
             self.tops.append(y)
@@ -294,9 +300,12 @@ class Canvas(QAbstractScrollArea):
     def scale(self) -> float:
         return self.zoom * PT
 
-    def set_zoom(self, zoom: float | None, at: QPointF | None = None):
-        """Zoom to a factor, or None to fit the page width. What is at the given place stays."""
-        self.fit = zoom is None
+    def set_zoom(self, zoom: float | str | None, at: QPointF | None = None):
+        """Zoom to a factor, None to fit the page width or "page" to fit all of the page.
+
+        What is at the given place stays there.
+        """
+        self.fit = "width" if zoom is None else "page" if zoom == "page" else ""
         view = QRectF(self.viewport().rect())
         if not at:
             at = view.center()
@@ -304,7 +313,7 @@ class Canvas(QAbstractScrollArea):
                 at = self._caret_line().p1()
         kept = self._anchor(at.y()) if self.tops else None
         across = (at.x() - self.origin(kept[0]).x()) / self.scale if kept else 0
-        if zoom is not None:
+        if not self.fit:
             self.zoom = max(0.2, min(6.0, zoom))
         self._layout()
         if kept:
@@ -313,6 +322,8 @@ class Canvas(QAbstractScrollArea):
             bar = self.horizontalScrollBar()
             bar.setValue(round(bar.value() + self.origin(kept[0]).x() + across * self.scale
                                - at.x()))
+            if self.fit == "page":
+                self.go_to(kept[0])
 
     def go_to(self, page: int):
         if 0 <= page < len(self.tops):
@@ -646,6 +657,18 @@ class Canvas(QAbstractScrollArea):
 
     def paintEvent(self, event):
         p = QPainter(self.viewport())
+        try:
+            self._paint(p, event)
+            self.fault = ""
+        except Exception as exc:
+            # Qt would paint again at once, fail again, and never get to anything else.
+            if self.fault != repr(exc):
+                self.fault = repr(exc)
+                QTimer.singleShot(0, partial(sys.excepthook, *sys.exc_info()))
+        finally:
+            p.end()
+
+    def _paint(self, p, event):
         p.fillRect(event.rect(), QColor(theme.c["canvas"]))
         if not self.view:
             return
@@ -839,13 +862,17 @@ class Canvas(QAbstractScrollArea):
         return True
 
     def keyPressEvent(self, e):
-        if self.view and not self.active and e.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter,
-                                                         Qt.Key.Key_F2):
-            self.startRequested.emit()
+        if self.view and e.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_F2):
+            if self.active:
+                self.field.setFocus()
+            else:
+                self.startRequested.emit()
+        elif self.active and e.key() == Qt.Key.Key_Escape:
+            self.field.cancel.emit()
         elif self._scroll_by_key(e):
             pass
         else:
-            if self.view and not self.active and e.text().strip() and e.text().isprintable() \
+            if self.view and e.text().strip() and e.text().isprintable() \
                     and not e.modifiers() & Qt.KeyboardModifier.ControlModifier:
                 self.typedNowhere.emit()
             super().keyPressEvent(e)

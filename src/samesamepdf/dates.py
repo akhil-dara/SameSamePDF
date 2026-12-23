@@ -12,7 +12,8 @@ _MONTH = {name[:n].lower(): i for i, name in enumerate(MONTHS, 1) for n in range
 _ZONE = r"(?:\s*(Z|UTC|GMT)|\s*(?:UTC|GMT)?\s*([+-])(\d{1,2}):?(\d{2})?)?"
 _TIME = r"(?:[\s,T]+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(am|pm)?" + _ZONE + r")?\s*$"
 _FORMS = (
-    re.compile(r"\s*(?P<y>\d{4})-(?P<m>\d{1,2})-(?P<d>\d{1,2})" + _TIME, re.IGNORECASE),
+    re.compile(r"\s*(?P<y>\d{4})[-/.](?P<m>\d{1,2})[-/.](?P<d>\d{1,2})" + _TIME, re.IGNORECASE),
+    re.compile(r"\s*(?P<d>\d{1,2})[-/.](?P<m>\d{1,2})[-/.](?P<y>\d{4})" + _TIME, re.IGNORECASE),
     re.compile(r"\s*(?P<d>\d{1,2})(?:st|nd|rd|th)?\s+(?P<m>[a-z]{3,9})\.?,?\s+(?P<y>\d{4})" + _TIME,
                re.IGNORECASE),
     re.compile(r"\s*(?P<m>[a-z]{3,9})\.?\s+(?P<d>\d{1,2})(?:st|nd|rd|th)?,?\s+(?P<y>\d{4})" + _TIME,
@@ -40,10 +41,11 @@ def show(text: str) -> str:
     return out + f" UTC{'+' if minutes > 0 else '-'}{abs(minutes) // 60:02}:{abs(minutes) % 60:02}"
 
 
-def read(text: str, before: str = "") -> str:
+def read(text: str, before: str = "", day_first: bool | None = None) -> str:
     """A typed date in the form that is stored. Raises BadDate with what is wrong.
 
     before: the value being replaced; its time zone is used when none is typed.
+    day_first: how to read 03/04/2025, if that is known
     """
     if text.startswith("D:") and parse_date(text):
         return text
@@ -57,6 +59,12 @@ def read(text: str, before: str = "") -> str:
         raise BadDate("Write the date like 14 January 2025, 09:30.")
     y, d, month = int(m["y"]), int(m["d"]), m["m"]
     month = int(month) if month.isdigit() else _MONTH.get(month.lower())
+    if m.re is _FORMS[1] and month and d <= 12:
+        if day_first is None and month <= 12 and d != month:
+            raise BadDate(f"“{text.split()[0]}” can be read in two ways. Write the date like "
+                          "14 January 2025, 09:30.")
+        if month > 12 or day_first is False:
+            d, month = month, d
     if not month or month > 12:
         raise BadDate(f"“{m['m']}” is not a month.")
     hour, minute, second, half, utc, sign, zh, zm = m.groups()[-8:]

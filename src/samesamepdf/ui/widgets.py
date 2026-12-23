@@ -6,11 +6,12 @@ import re
 from html import escape
 
 from PySide6.QtCore import QRectF, QSize, Qt
-from PySide6.QtGui import QPainter, QTextDocument
+from PySide6.QtGui import QAccessible, QAccessibleAnnouncementEvent, QPainter, QTextDocument
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QListWidgetItem,
+    QMenu,
     QMessageBox,
     QPushButton,
     QSizePolicy,
@@ -136,12 +137,28 @@ def tool(icon, name, tip=None, slot=None, checkable=False) -> QToolButton:
     return b
 
 
+def opens(b, menu: QMenu):
+    """Give a button a menu, and the arrow that says so."""
+    b.setMenu(menu)
+    b.setProperty("opens", "menu")
+    return b
+
+
 def recolor(root: QWidget):
     """Redraw icons after the Windows theme changes."""
     for b in [*root.findChildren(QPushButton), *root.findChildren(QToolButton)]:
         name = b.property("icon_name")
         if name:
             b.setIcon(theme.icon(name, "on_accent" if b.property("kind") == "primary" else "text"))
+
+
+def announce(w: QWidget, text: str, role: str):
+    """Have a screen reader say what has just appeared, since nothing else draws it there."""
+    if text and QAccessible.isActive():
+        e = QAccessibleAnnouncementEvent(w, text)
+        if role == "error":
+            e.setPoliteness(QAccessible.AnnouncementPoliteness.Assertive)
+        QAccessible.updateAccessibility(e)
 
 
 class Message(QLabel):
@@ -155,6 +172,8 @@ class Message(QLabel):
         self.hide()
 
     def say(self, text="", role="muted"):
+        if text != self.text():
+            announce(self, text, role)
         self.setText(text)
         self.setProperty("role", role)
         self.setMargin(self.inset if role in ("ok", "warn", "error") else 0)

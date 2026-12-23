@@ -232,3 +232,87 @@ def test_scrub_warns_about_names_and_not_about_the_language():
     assert [r for r in report.remaining if "Annual Review 2025" in r]       # the first heading
     assert not [r for r in report.remaining if "“en”" in r]
     assert not M.read_pdf(out).xmp_raw
+
+
+def test_a_field_that_is_there_is_not_replaced_by_adding_it(doc):
+    before = doc.data
+    for name in ("Title", "title", " Title ", "Department", "dc:title", "acme:Ref"):
+        with pytest.raises(M.MetadataError, match="already"):
+            M.add_field(doc, name, "x")
+    for name in ("", "  ", "nope:Thing"):
+        with pytest.raises(M.MetadataError):
+            M.add_field(doc, name, "x")
+    assert doc.data == before
+    assert M.add_field(doc, "Cost centre", "42") and M.add_field(doc, "dc:rights", "Me")
+    m = reopen(doc)
+    assert m.info_text()["Cost centre"] == "42" and m.xmp.properties()["dc:rights"].text == "Me"
+
+
+def test_adding_a_usual_field_works_like_editing_it(doc):
+    M.remove_field(doc, row(doc, "Title"))
+    M.add_field(doc, "Title", "New")
+    assert (row(doc, "Title").info, row(doc, "Title").xmp) == ("New", "New")
+    with pytest.raises(M.MetadataError, match="date"):
+        M.add_field(doc, "CreationDate", "soon")
+
+
+def test_a_value_typed_for_xmp_goes_there_even_if_the_file_has_none():
+    d = Document(standard())
+    M.set_field(d, row(d, "Title"), "Both")
+    assert M.read(d).xmp is None                # editing never adds a second place by itself
+    M.set_field(d, row(d, "Title"), "Now in XMP too", typed="xmp")
+    m = reopen(d)
+    assert m.info_text()["Title"] == m.xmp.properties()["dc:title"].text == "Now in XMP too"
+
+
+def test_a_saved_date_is_not_turned_back(doc, tmp_path):
+    """Once a save has set the modified date, leaving the date alone means leaving that one."""
+    path = tmp_path / "a.pdf"
+    M.change(doc, {"Title": "One"})
+    doc.save(path, touch_date=False)
+    assert M.read_pdf(path.read_bytes()).info_text()["ModDate"] == "D:20200102030405+05'30'"
+    M.change(doc, {"Title": "Two"})
+    doc.save(path)
+    saved = M.read_pdf(path.read_bytes())
+    assert saved.info_text()["ModDate"] > "D:2026"
+    M.change(doc, {"Title": "Three"})
+    assert M.read_pdf(doc.output(touch_date=False)).info == {
+        **saved.info, "Title": M.encode_info("Title", "Three")}
+    doc.save(path, touch_date=False)
+    now = M.read_pdf(path.read_bytes())
+    for r in M.rows(now):
+        if r.key in ("ModDate", "xmp:MetadataDate"):
+            assert (r.info, r.xmp) == next((q.info, q.xmp) for q in M.rows(saved) if q.key == r.key)
+    M.set_field(doc, row(doc, "ModDate"), "2021-05-06T07:08:09+05:30")
+    doc.save(path, touch_date=False)            # a date the user typed still wins
+    assert M.read_pdf(path.read_bytes()).info_text()["ModDate"] == "D:20210506070809+05'30'"
+
+
+def test_templates_leave_out_what_belongs_to_one_document():
+    d = Document(with_xmp(standard()))
+    M.change(d, {}, {"xmpMM:DocumentID": "uuid:1", "xmpMM:InstanceID": "uuid:2",
+                     "pdf:PDFVersion": "1.7", "dc:rights": "Me"},
+             namespaces={"xmpMM": M.NAMESPACES["xmpMM"]})
+    kept = M.export_template(M.read(d))
+    assert kept["xmp"]["dc:rights"] == "Me" and kept["info"]["Title"]
+    assert not {"xmpMM:DocumentID", "xmpMM:InstanceID", "pdf:PDFVersion"} & set(kept["xmp"])
+
+
+def test_the_version_of_another_file_is_not_suggested():
+    d = Document(with_xmp(standard()))
+    M.change(d, {}, {"pdf:PDFVersion": "1.7"})
+    plan = {i.row.key: i for i in M.import_plan(M.read(Document(standard())), M.read(d))}
+    assert not plan["pdf:PDFVersion"].default and plan["Title"].default
+
+
+def test_a_cleaned_copy_cannot_be_traced_by_its_identifier(doc):
+    with pikepdf.open(io.BytesIO(doc.data)) as pdf:
+        pdf.trailer.ID = pikepdf.Array([pikepdf.String(b"A" * 16), pikepdf.String(b"B" * 16)])
+        buf = io.BytesIO()
+        pdf.save(buf, fix_metadata_version=False)
+    with pikepdf.open(io.BytesIO(buf.getvalue())) as pdf:
+        old = {bytes(v) for v in pdf.trailer.ID}
+    data, _ = M.scrub(buf.getvalue())
+    with pikepdf.open(io.BytesIO(data)) as pdf:
+        new = {bytes(v) for v in pdf.trailer.get("/ID", [])}
+    assert old and not old & new and b"A" * 16 not in data and (b"41" * 16) not in data

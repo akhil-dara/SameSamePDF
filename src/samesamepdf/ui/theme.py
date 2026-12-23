@@ -38,12 +38,13 @@ ICONS = {
     "find": "M9.5 4a5.5 5.5 0 1 0 0 11 5.5 5.5 0 0 0 0-11zM13.6 13.6 18 18",
     "template": "M5 3h8l4 4v12H5zM13 3v4h4M8 11h6M8 14.5h6",
     "link": "M9 13l4-4M8 9.5 5.8 11.7a3.2 3.2 0 0 0 4.5 4.5L12.5 14M14 12.5l2.2-2.2a3.2 3.2 0 0 0-4.5-4.5L9.500 8",
-    "wrap": "M4 6h16M4 12h13a3.500 3.500 0 010 7h-5M14.500 16.500L12 19l2.500 2.500M4 18h4",
+    "wrap": "M3 6h15M3 12h12a3.250 3.250 0 010 6.500h-4.500M13 16l-2.500 2.500L13 21M3 18.500h4",
     "down": "M6 9l5 5 5-5",
     "up": "M6 13l5-5 5 5",
     "close": "M6 6l10 10M16 6 6 16",
     "eye": "M2.5 11S5.500 5.500 11 5.500 19.500 11 19.500 11 16.500 16.500 11 16.500 2.500 11 2.500 11zM11 8.700a2.300 2.300 0 1 0 0 4.600 2.300 2.300 0 0 0 0-4.600z",
-    "more": "M5 11h.01M11 11h.01M17 11h.01",
+    "more": "M4.4 11a.6.6 0 1 0 1.2 0 .6.6 0 1 0-1.2 0M10.4 11a.6.6 0 1 0 1.2 0 .6.6 0 1 0-1.2 0"
+            "M16.4 11a.6.6 0 1 0 1.2 0 .6.6 0 1 0-1.2 0",
     "back": "M10 5l-6 6 6 6M4 11h14",
 }
 
@@ -88,8 +89,9 @@ def apply(app):
                  QPalette.ColorRole.WindowText):
         pal.setColor(QPalette.ColorGroup.Disabled, role, QColor(c["disabled"]))
     app.setPalette(pal)
-    tick = Path(__file__).parent / "assets" / f"tick_{'dark' if dark else 'light'}.svg"
-    app.setStyleSheet(SHEET.format(**c, tick=tick.as_posix()))
+    which, assets = "dark" if dark else "light", Path(__file__).parent / "assets"
+    app.setStyleSheet(SHEET.format(**c, tick=(assets / f"tick_{which}.svg").as_posix(),
+                                   down=(assets / f"down_{which}.svg").as_posix()))
 
 
 SHEET = """
@@ -119,7 +121,8 @@ QPushButton:disabled, QToolButton:disabled {{ color: {disabled}; background: {pa
 QPushButton[kind="primary"], QToolButton[kind="primary"] {{ background: {accent}; color: {on_accent};
     border: 1px solid {accent}; font-weight: 600; }}
 QPushButton[kind="primary"]:hover, QToolButton[kind="primary"]:hover {{ background: {accent_hover}; }}
-QPushButton[kind="primary"]:focus, QToolButton[kind="primary"]:focus {{ border: 2px solid {text}; }}
+QPushButton[kind="primary"]:focus, QToolButton[kind="primary"]:focus {{ background: {accent_hover};
+    border: 3px double {on_accent}; padding: 4px 10px; }}
 QPushButton[kind="primary"]:disabled, QToolButton[kind="primary"]:disabled {{ background: {hover};
     color: {disabled}; border-color: {line}; }}
 QToolButton[kind="bare"] {{ border: 1px solid transparent; background: transparent; padding: 5px; }}
@@ -135,6 +138,7 @@ QPushButton[kind="tab"]:focus {{ border: 2px solid {accent}; padding: 4px 12px; 
 QPushButton[kind="recent"] {{ border: 1px solid transparent; background: transparent; text-align: left;
     padding: 8px 10px; }}
 QPushButton[kind="recent"]:hover {{ background: {hover}; }}
+QPushButton[kind="recent"]:focus {{ border: 2px solid {accent}; padding: 7px 9px; }}
 QPushButton[kind="link"] {{ border: 1px solid transparent; background: transparent; color: {muted};
     padding: 0 6px; min-height: 16px; }}
 QPushButton[kind="link"]:hover {{ color: {text}; background: {hover}; }}
@@ -143,6 +147,11 @@ QPushButton[kind="tab"]:disabled {{ color: {disabled}; background: transparent; 
 QPushButton[kind="seg"], QPushButton[kind="seg"]:focus {{ padding: 5px 8px; }}
 QPushButton[kind="seg"]:checked {{ background: {tint}; border-color: {accent}; color: {accent};
     font-weight: 600; }}
+QPushButton[opens="menu"], #linebar QToolButton[opens="menu"] {{ padding-right: 26px; }}
+QPushButton[opens="menu"]:focus {{ padding-right: 25px; }}
+QPushButton[opens="menu"]::menu-indicator, QToolButton[opens="menu"]::menu-indicator {{
+    image: url({down}); width: 11px; height: 11px; subcontrol-origin: border;
+    subcontrol-position: center right; right: 9px; }}
 
 QLineEdit {{ background: {field}; border: 1px solid {strong}; border-radius: 6px; padding: 6px 8px;
     selection-background-color: {accent}; selection-color: {on_accent}; }}
@@ -155,7 +164,8 @@ QCheckBox::indicator, QTreeView::indicator {{ width: 15px; height: 15px; border:
     border-radius: 4px; background: {field}; }}
 QCheckBox::indicator:checked, QTreeView::indicator:checked {{ background: {accent};
     border-color: {accent}; image: url({tick}); }}
-QCheckBox::indicator:focus {{ border: 2px solid {accent}; }}
+QCheckBox::indicator:focus {{ border: 2px solid {accent}; width: 13px; height: 13px; }}
+QCheckBox::indicator:checked:focus {{ border-color: {text}; }}
 
 QTreeView, QListWidget {{ background: {field}; border: 1px solid {line}; border-radius: 6px;
     outline: 0; }}
@@ -168,11 +178,13 @@ QTreeView::branch, QTreeView::branch:selected {{ background: transparent; }}
 QTreeView:focus {{ border: 1px solid {accent}; }}
 QTreeView QLineEdit, QTreeView QLineEdit:focus {{ border: 2px solid {accent}; border-radius: 0;
     padding: 0 6px; min-height: 0; }}
+QTreeView QLineEdit[bad="true"], QTreeView QLineEdit[bad="true"]:focus {{ border-color: {error}; }}
 #rows, #rows:focus {{ background: transparent; border: 0; border-top: 1px solid {line};
     border-radius: 0; }}
 #rows:focus {{ border-color: {accent}; }}
 #rows::item {{ border-bottom: 1px solid {line}; }}
 #rows::item:hover {{ background: {hover}; }}
+#thumbs::item:focus, QTreeView::item:focus {{ border: 2px solid {accent}; }}
 QHeaderView::section {{ background: {panel}; color: {muted}; border: 0;
     border-bottom: 1px solid {line}; padding: 7px 8px; font-weight: 600; }}
 #thumbs, #thumbs:focus {{ background: {window}; border: 0; border-right: 1px solid {line};

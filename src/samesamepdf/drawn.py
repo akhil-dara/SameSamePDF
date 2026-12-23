@@ -20,6 +20,7 @@ _S = rb"[\x00\t\n\x0c\r ]"
 _STEP = re.compile(rb"((?:[-+.\d]++" + _S + rb"++)*+)(re|[mlcvyh])(?=" + _S + rb"|$)" + _S + rb"*+")
 MOST_BYTES = 8 << 20        # of paths on one page that are held against invisible text
 REACH = 0.1                 # em; how far a thickened letter may reach out of the plain one
+BOLD = 0.005                # em; reaching out more than this makes letters look bold
 UNEVEN = 0.035              # em; how much that may differ from letter to letter
 MOST_CELLS = 200_000        # that the letters of a page may take up, however large they are
 MOST_COMPARED = 2_000_000   # letters held against parts of paths
@@ -91,6 +92,12 @@ def drawings(doc, pt: PageText) -> dict:
     return out
 
 
+def thickened(doc, pt: PageText) -> frozenset:
+    """The invisible characters whose drawings look bold."""
+    return frozenset(c for c, found in drawings(doc, pt).items()
+                     if any(sum(d.thick) / 4 > BOLD for d in found))
+
+
 def pictured(doc, pt: PageText) -> frozenset:
     """Numbers of the lines that are only invisible text on a picture, so no edit would show."""
     if pt.pictured is None:
@@ -104,7 +111,7 @@ def pictured(doc, pt: PageText) -> frozenset:
 
 def _paths(doc, pt, sid, cells):
     """The paths of a stream of which every part lies on an invisible letter."""
-    data, left, compared = doc.stream_data(sid), MOST_BYTES, [MOST_COMPARED]
+    data, left, compared = pt.data(doc, sid), MOST_BYTES, [MOST_COMPARED]
     for at, end, ctm in sorted((at, end, ctm) for stream, at, end, ctm
                                in chain(pt.drawings, pt.curves) if stream == sid):
         for paint in PAINT.finditer(data, at, end):
@@ -248,7 +255,7 @@ def along(doc, pt: PageText, edits: list) -> tuple[dict, list]:
             boxes.append(box)
     pieces: dict = {}
     for d, (shifts, new) in changed.items():
-        data = doc.stream_data(d.stream)
+        data = pt.data(doc, d.stream)
         parts = [_shifted(data, p, d, shifts[p.letter]) if shifts.get(p.letter)
                  else data[p.start:p.end] for p in d.pieces
                  if p.letter not in shifts or shifts[p.letter]] + new

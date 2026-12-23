@@ -61,6 +61,7 @@ every change checked against the original
 | **Remove all metadata** | Saves a clean copy and checks that nothing is left. |
 | **Long documents** | Search and Replace all use several processor cores, so the window stays responsive in documents with 1,000 pages. |
 | **Change check** | Compares pixels, text, structure and metadata with the original before you save. |
+| **Crash recovery** | After a crash or a power cut, the app offers your unsaved changes when it starts again. |
 | **Structure kept** | Text order, tags, fonts, object numbers and unedited content stay as they were. |
 
 ## A tour
@@ -68,14 +69,14 @@ every change checked against the original
 ### Edit
 
 Click any text and type. The bar shows the font and size, the change list shows every edit, and each one can
-be taken back on its own. The page you edit is compared with the original after every change.
+be taken back on its own, or several at once. The page you edit is compared with the original after every change.
 
 <p align="center"><img src="docs/images/edit.png" alt="A line being edited on the page, with the list of changes beside it" width="100%"></p>
 
 ### Metadata
 
 A PDF can store the same facts in two places. SameSamePDF shows both, marks where they disagree, and changes
-them together or one at a time. Dates can be typed in ordinary words and keep their time zone.
+them together or one at a time. Dates can be typed in ordinary words or numbers and keep their time zone.
 
 <p align="center"><img src="docs/images/metadata.png" alt="Document information and XMP side by side" width="100%"></p>
 
@@ -167,7 +168,7 @@ changes and writes nothing. Templates can use `{filename}`, `{today}` and `{page
 | `Tab` / `Shift+Tab` | Keep it and go to the next / previous piece of text |
 | `Ctrl+B` / `Ctrl+I` | Bold / italic |
 | `Ctrl+Enter` | Move extra words down |
-| `Ctrl+F` | Find and replace |
+| `Ctrl+F` / `Ctrl+H` | Find / replace |
 | `Ctrl+Z` / `Ctrl+Y` | Undo / redo |
 | `Ctrl+1` / `Ctrl+2` / `Ctrl+3` | Edit / Metadata / Check |
 | Hold `F8` | See the original page |
@@ -223,8 +224,10 @@ SameSamePDF never writes its own name into your file.
 ## Privacy and security
 
 SameSamePDF has no network code, no telemetry and no accounts. Your files stay on your computer. It writes only
-the files you save and its own settings. The links in the Help window open in your web browser, and only when you
-click them.
+the files you save and its own settings. While you have unsaved changes, it also keeps a note of them beside the
+settings, so that a crash does not lose them. Saving, discarding or undoing the changes deletes the note.
+
+The links in the Help window open in your web browser, and only when you click them.
 
 To report a security problem, see [SECURITY.md](SECURITY.md).
 

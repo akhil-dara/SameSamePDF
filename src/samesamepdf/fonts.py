@@ -1150,7 +1150,8 @@ def _outline(font, name):
     return sorted(out)
 
 
-_known: dict[tuple, tuple] = {}      # answers of find_installed, by embedded font program
+# What find_installed answered: a copy by embedded font program, a reason by program and letters.
+_known: dict[tuple, tuple] = {}
 
 
 def _program_key(font: Font) -> tuple:
@@ -1186,9 +1187,17 @@ def find_installed(font: Font) -> tuple[Copy | None, str]:
     if font.fd is None or "/FontFile2" not in font.fd:
         return _find_installed(font)
     key = _program_key(font)
-    if key not in _known:
-        _known[key] = _find_installed(font)
-    return _known[key]
+    if key in _known:
+        return _known[key]
+    # A file can have several entries for one font program, and one of them may be for a space
+    # only. Finding a copy says something about the program, not finding one about the entry.
+    mine = *key, frozenset(t for t, codes in list(font._codes.items())
+                           if len(t) == 1 and font.has_glyph(codes[0]))
+    if mine not in _known:
+        found = _find_installed(font)
+        _known[mine if found[0] is None else key] = found
+        return found
+    return _known[mine]
 
 
 def remember(family: str, program: bytes, copy: Copy):
@@ -1255,6 +1264,7 @@ def _find_installed(font: Font) -> tuple[Copy | None, str]:
     reason = f"{font.typeface} is not installed on this computer"
     own = [face for key in _keys(font.family) for face in _own_fonts().get(key, [])]
     other = f"the copy of {font.typeface} on this computer is a different version"
+    few = "this file has too few letters of the font to compare"
     fits = []
     for path, i in [*installed_faces(font.family), *own]:
         full = TTFont(path, fontNumber=i)
@@ -1262,12 +1272,14 @@ def _find_installed(font: Font) -> tuple[Copy | None, str]:
             continue
         same, of = _in_common(font, sub, full)
         number = round(full["head"].fontRevision, 3) == round(sub["head"].fontRevision, 3)
-        if not same:
+        if not same and not of:
+            reason = f"{few} it with the copy on this computer"
+        elif not same:
             reason = other
         elif number and same == of or same >= ENOUGH:
             fits.append(Copy(full, same, of, number and same == of))
         else:
-            reason = f"{other}, and this file has too few letters of the font to compare them"
+            reason = f"{other}, and {few} them"
     if not fits:
         return None, reason
 

@@ -110,3 +110,16 @@ def test_text_may_not_leave_the_page():
     x = line(doc, "March")
     assert doc.preview_text(0, x.index, x.text + " more" * 20)[1].off_page
     assert not doc.preview_text(0, x.index, x.text + " more")[1].off_page
+
+
+def test_a_file_with_everything_taken_back_is_not_changed():
+    doc = Document(standard())
+    for old, new in (("March", "April"), ("Left cell", "Left box")):
+        ln = line(doc, old)
+        doc.edit_text(0, ln.index, ln.text.replace(old, new))
+    doc.take_back(doc.steps[:1])
+    assert doc.modified
+    doc.take_back(doc.steps)
+    assert not doc.modified and doc.data == doc.base
+    doc.undo()
+    assert doc.modified

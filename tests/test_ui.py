@@ -14,25 +14,31 @@ os.environ.setdefault("QT_QPA_FONTDIR", os.path.join(os.environ.get("WINDIR", ""
 import pikepdf
 import pytest
 from conftest import ARIAL, arial_pdf, paragraphs, raw_pdf, standard, with_xmp
-from PySide6.QtCore import QPoint, QPointF, QRect, QSettings, Qt, QTimer
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QSettings, Qt, QTimer
+from PySide6.QtGui import QKeyEvent, QScreen
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
     QAbstractButton,
     QApplication,
+    QDialog,
     QLabel,
     QLineEdit,
     QMessageBox,
+    QPushButton,
+    QScrollArea,
+    QStyleOptionViewItem,
     QWidget,
 )
-from test_drawn_letters import scanned
+from test_drawn_letters import SAMPLE, scanned
 from test_partly_shared import invoices
 from test_shared import letterhead
 
+from samesamepdf import fonts
 from samesamepdf import metadata as M
 from samesamepdf.document import Document
 from samesamepdf.ui import theme
 from samesamepdf.ui.app import Window
-from samesamepdf.ui.widgets import Elided
+from samesamepdf.ui.widgets import HTML, Elided, Message
 
 
 @pytest.fixture(scope="session")
@@ -307,6 +313,133 @@ def test_dates_are_read_the_way_people_write_them(win):
     assert field(win, "Created").text(1) == "14 January 2025, 09:30 UTC"
 
 
+def test_dates_in_numbers_can_be_typed(win):
+    win.show_tab(2)
+    field(win, "Created").setText(1, "14/03/2024")
+    assert field(win, "Created").text(1).startswith("14 March 2024, 00:00")
+
+
+def test_a_wrong_date_is_marked_where_it_was_typed(win):
+    win.show_tab(2)
+    field(win, "Created").setText(1, "soon")
+    assert wait(lambda: win.meta.table.viewport().findChild(QLineEdit))
+    typed = win.meta.table.viewport().findChild(QLineEdit)
+    assert typed.text() == "soon" and typed.property("bad")
+
+
+def select(win, name, column=0):
+    win.meta.table.setCurrentItem(field(win, name), column)
+    win.meta.table.setFocus()
+
+
+def test_the_metadata_table_can_be_used_with_the_keyboard(win, tmp_path):
+    show(win, tmp_path, with_xmp(standard()))
+    win.show_tab(2)
+    t = win.meta.table
+
+    def key(k):
+        QTest.keyClick(t, k)
+        QTest.qWait(10)
+
+    def type_in(text):
+        ed = t.viewport().findChild(QLineEdit)
+        ed.selectAll()
+        QTest.keyClicks(ed, text)
+        QTest.keyClick(ed, Qt.Key.Key_Return)
+        QTest.qWait(20)
+    win.activateWindow()
+    win.meta.both.setChecked(False)
+    select(win, "Title")
+    key(Qt.Key.Key_F2)                      # on the name, which cannot change: the value then
+    type_in("One")
+    assert t.hasFocus() and t.currentItem().text(0) == "Title"
+    for _ in range(3):
+        key(Qt.Key.Key_Right)
+    assert t.currentColumn() == 2
+    key(Qt.Key.Key_Return)
+    type_in("Two")
+    assert t.hasFocus() and t.currentColumn() == 2
+    key(Qt.Key.Key_Down)
+    assert t.currentItem().text(0) == "Author"
+    r = next(r for r in M.rows(M.read(win.doc)) if r.key == "Title")
+    assert (r.info, r.xmp) == ("One", "Two")
+
+
+def test_the_table_says_what_saving_does_to_the_date(win, tmp_path):
+    def shown():
+        t = win.meta.table
+        opt = QStyleOptionViewItem()
+        t.itemDelegate().initStyleOption(opt, t.indexFromItem(field(win, "Modified"), 1))
+        return opt.text
+    show(win, tmp_path, with_xmp(standard()))
+    win.show_tab(2)
+    before = shown()
+    assert "(" not in before
+    field(win, "Title").setText(1, "New")
+    assert shown() == before + "  (set to now when you save)"
+    assert field(win, "Modified").text(1) == before         # not part of the value
+    assert win.save() and "(" not in shown() and shown() != before
+    saved = shown()
+    win.touch.setChecked(False)
+    try:
+        field(win, "Title").setText(1, "Newer")
+        assert shown() == f"{before}  (stays {saved}, as saved)"
+        assert win.save() and shown() == saved
+    finally:
+        win.touch.setChecked(True)
+
+
+def test_xmp_is_added_only_where_somebody_types_it(win):
+    win.show_tab(2)
+    assert "has no XMP" in win.meta.about.text()
+    field(win, "Title").setText(1, "Plain")
+    assert not M.read(win.doc).xmp
+    field(win, "Title").setText(2, "In both")
+    now = M.read(win.doc)
+    assert now.info_text()["Title"] == now.xmp.properties()["dc:title"].text == "In both"
+    assert "has no XMP" not in win.meta.about.text()
+
+
+def test_adding_a_field_never_replaces_one(win, tmp_path, monkeypatch):
+    show(win, tmp_path, with_xmp(standard()))
+    win.show_tab(2)
+    before = win.doc.data
+
+    def fill(name, value):
+        def run(dialog):
+            seen.append(dialog)
+            a, b = dialog.findChildren(QLineEdit)
+            a.setText(name)
+            b.setText(value)
+            ok = next(x for x in dialog.findChildren(QPushButton) if x.text() == "Add field")
+            said.append((ok.isEnabled(), dialog.findChild(Message).text()))
+            ok.click()
+            said.append(dialog.findChild(Message).text())
+            return dialog.result()
+        monkeypatch.setattr(QDialog, "exec", run)
+        win.meta.add_field()
+    seen, said = [], []
+    fill("title", "x")
+    assert said == [(False, "This file already has the field Title. Change its value in the list."),
+                    "This file already has the field Title. Change its value in the list."]
+    assert win.doc.data == before
+    said.clear()
+    fill("nope:Thing", "x")
+    assert said[0] == (True, "") and "nope" in said[1] and win.doc.data == before
+    fill("Cost centre", "42")
+    assert M.read(win.doc).info_text()["Cost centre"] == "42"
+    assert win.meta.table.currentItem().text(0) == "Cost centre"
+
+
+def test_a_template_does_not_bring_dates_along(win, tmp_path):
+    t = tmp_path / "Lift.json"
+    t.write_text(json.dumps(M.export_template(M.read(Document(with_xmp(standard()))))))
+    win.show_tab(2)
+    win.meta.load_template(str(t))
+    ticked = {win.meta.plan[k].row.label for k in win.meta._chosen()}
+    assert "Title" in ticked and not {"Created", "Modified"} & ticked
+
+
 def test_a_template_is_shown_before_it_is_applied(win, tmp_path):
     t = tmp_path / "Lift.json"
     t.write_text(json.dumps({**M.export_template(M.read(Document(with_xmp(standard()))))}))
@@ -485,6 +618,31 @@ def test_one_change_is_taken_back_from_the_list(win):
     assert "March" in text and "Left box" in text and e.changes.count() == 1
     win.undo()
     assert e.changes.count() == 2
+
+
+def test_several_changes_are_taken_back_at_once(win):
+    e = win.edit
+    for old, new in (("March", "April"), ("Left cell", "Left box"), ("Right cell", "Right box")):
+        line = click(win, old)
+        e.field.setText(line.text.replace(old, new))
+        assert e.finish()
+    e.check_now()
+    assert e.changes.count() == 3
+    e.changes.setFocus()
+    e.changes.setCurrentRow(0)
+    assert e.back_btn.text() == "Take back"
+    QTest.keyClick(e.changes, Qt.Key.Key_Down, Qt.KeyboardModifier.ShiftModifier)
+    assert e.back_btn.text() == "Take back 2"
+    last = e.changes.item(2).text()
+    QTest.keyClick(e.changes, Qt.Key.Key_Delete)
+    assert e.changes.count() == 1 and e.changes.item(0).text() == last
+    assert "2 changes" in win.status.text()
+    win.undo()
+    assert e.changes.count() == 3
+    e.changes.setFocus()
+    QTest.keyClick(e.changes, Qt.Key.Key_A, Qt.KeyboardModifier.ControlModifier)
+    QTest.keyClick(e.changes, Qt.Key.Key_Delete)
+    assert not win.doc.modified and win.doc.data == win.doc.base and e.canvas.hasFocus()
 
 
 def test_an_unexpected_error_is_shown_and_written_down(win, tmp_path, monkeypatch):
@@ -1282,3 +1440,647 @@ def test_real_text_on_a_scan_can_be_edited(win, tmp_path):
     assert e.field.text() == "Received"
     QTest.keyClick(e.field, Qt.Key.Key_Tab)             # there is nothing else to go to
     assert e.field.text() == "Received"
+
+
+def boxes(monkeypatch, press):
+    """Answer the program's own questions with the button of this name; returns what they said."""
+    said = []
+
+    def run(box):
+        said.append(box.text())
+        b = next(b for b in box.buttons() if b.text().replace("&", "") == press)
+        b.click()
+        return 0
+    monkeypatch.setattr(QMessageBox, "exec", run)
+    monkeypatch.setattr(QMessageBox, "clickedButton", lambda box: next(
+        b for b in box.buttons() if b.text().replace("&", "") == press))
+    return said
+
+
+def test_a_file_changed_by_another_program_is_not_overwritten_unasked(win, monkeypatch):
+    path = Path(win.doc.path)
+    click(win, "March")
+    win.edit.field.setText("Statement for April")
+    assert win.edit.finish()
+    theirs = path.read_bytes() + b"\n% another program"
+    path.write_bytes(theirs)
+    said = boxes(monkeypatch, "Cancel")
+    assert not win.save() and path.read_bytes() == theirs and win.doc.modified
+    assert "another program" in said[0]
+    said = boxes(monkeypatch, "Replace it")
+    assert win.save() and path.read_bytes() != theirs and len(said) == 1
+    click(win, "April")
+    win.edit.field.setText("Statement for May")
+    assert win.edit.finish() and win.save() and len(said) == 1      # its own saving is known
+
+
+def test_a_file_that_was_only_touched_is_saved_without_a_question(win, monkeypatch):
+    path = Path(win.doc.path)
+    click(win, "March")
+    win.edit.field.setText("Statement for April")
+    assert win.edit.finish()
+    os.utime(path, (1, 1))
+    said = boxes(monkeypatch, "Cancel")
+    assert win.save() and not said
+
+
+def test_undo_shows_what_it_changed(win, tmp_path):
+    e = show(win, tmp_path, invoices(("2021", "2022", "2023", "2024", "2025", "2026")))
+    c = e.canvas
+    line = next(ln for ln in win.doc.page_text(0).lines if ln.text.strip())
+    e.select(0, line.index)
+    e.field.setText(line.text + "s")
+    assert e.finish()
+    c.verticalScrollBar().setValue(c.verticalScrollBar().maximum())
+    assert c.current > 0
+    win.undo()
+    assert c.current == 0 and c.flash and c.flash[0] == 0
+    assert win.status.text() == "Undone on page 1."
+    win.show_tab(2)
+    win.redo()
+    assert win.status.text() == "Done again on page 1." and win.stack.currentWidget() is win.meta
+    r = next(r for r in win.meta.rows.values() if r.info_key == "Title")
+    assert win.meta._do(M.set_field, r, "Another title", "both")
+    win.undo()
+    assert win.status.text() == "Undone: Edit Title."
+
+
+def test_letters_that_look_bold_show_as_bold(win, tmp_path):
+    sample = Path(__file__).with_name("data") / "bold-as-shapes.pdf"
+    e = show(win, tmp_path, sample.read_bytes())
+    bold = next(ln for ln in win.doc.page_text(0).lines
+                if ln.chars[0].op.unseen and ln.chars[0] not in win.doc.pictured(0))
+    e.select(0, bold.index)
+    b = e.bar.styles["bold"]
+    assert b.isChecked() and not b.isEnabled() and "drawn" in b.toolTip()
+    before = win.doc.data
+    e.style_text("bold")                    # Ctrl+B
+    assert win.doc.data == before and "drawn" in e.message.text()
+
+
+def test_a_refused_letter_comes_with_a_way_out(win):
+    line = click(win, "March")
+    e = win.edit
+    e.field.setText(line.text[:8] + "ż")
+    e._typed()
+    e._preview()
+    assert "“ż”" in e.message.text() and "Word the text without it." in e.message.text()
+    assert not e.bar.fits                   # the width was that of the text before
+    one = e.message.fontMetrics().height() + 2 * e.message.inset
+    assert e.message.height() < 2 * one     # no empty room around one line of text
+
+
+def test_recent_files_can_be_opened_while_one_is_open(win, tmp_path):
+    first = win.doc.path
+    assert not win.open_more.isVisible()
+    show(win, tmp_path, standard())
+    assert win.open_more.isVisible()
+    win.recent_menu.aboutToShow.emit()
+    names = [a.text() for a in win.recent_menu.actions()]
+    assert names == [first.name]
+    win.recent_menu.actions()[0].trigger()
+    assert win.doc.path == first
+
+
+def test_the_whole_page_can_be_fitted(win):
+    c = win.edit.canvas
+    c.set_zoom("page")
+    room, (w, h) = c.viewport().size(), c.sizes[0]
+    assert h * c.scale <= room.height() and w * c.scale <= room.width()
+    win.resize(win.width(), win.height() - 60)
+    QTest.qWait(20)
+    assert h * c.scale <= c.viewport().height()     # it goes on fitting
+    names = [a.text() for a in win.edit.zoom_menu.actions() if a.text()]
+    assert names[:2] == ["Fit page width\tCtrl+0", "Fit whole page"] and "100%" in names
+    next(a for a in win.edit.zoom_menu.actions() if a.text() == "100%").trigger()
+    assert c.zoom == 1 and win.edit.zoom_btn.text() == "100%"
+
+
+def test_messages_are_announced_to_screen_readers(win, monkeypatch):
+    from samesamepdf.ui import widgets
+    said = []
+    monkeypatch.setattr(widgets.QAccessible, "isActive", lambda: True)
+    monkeypatch.setattr(widgets.QAccessible, "updateAccessibility",
+                        lambda e: said.append((e.message(), e.politeness())))
+    kinds = widgets.QAccessible.AnnouncementPoliteness
+    win.say("Saved.", "ok")
+    win.say("")
+    win.edit.find_message.say("It failed.", "error")
+    win.edit.find_message.say("It failed.", "error")
+    assert said == [("Saved.", kinds.Polite), ("It failed.", kinds.Assertive)]
+
+
+def test_the_modified_date_explains_itself(win, tmp_path):
+    show(win, tmp_path, with_xmp(standard()))
+    win.show_tab(2)
+    m = win.meta
+
+    def pick(key):
+        for g in range(m.table.topLevelItemCount()):
+            for k in range(m.table.topLevelItem(g).childCount()):
+                it = m.table.topLevelItem(g).child(k)
+                if m.rows[it.data(0, Qt.ItemDataRole.UserRole)].info_key == key:
+                    win.say("")
+                    m.table.setCurrentItem(it, 1)
+    pick("ModDate")
+    assert "Saving sets this date" in win.status.text()
+    pick("Title")
+    assert not win.status.text()
+    win.touch.setChecked(False)
+    pick("ModDate")
+    assert not win.status.text()
+    win.touch.setChecked(True)
+
+
+def test_ctrl_h_goes_to_the_replacement(win):
+    e = win.edit
+    e.focus_replace()
+    e.find_field.setText("page")
+    assert e.finder.isVisibleTo(e)
+    seen = []
+    e.with_field.setFocus = lambda: seen.append(1)
+    e.focus_replace()
+    assert seen
+
+
+def test_recent_files_keep_their_full_path(win, tmp_path, monkeypatch):
+    """A name from the command line means another file, or none, once the folder is another."""
+    (tmp_path / "from here.pdf").write_bytes(standard())
+    monkeypatch.chdir(tmp_path)
+    win.open("from here.pdf")
+    assert win.doc.path == tmp_path / "from here.pdf"
+    monkeypatch.chdir(tmp_path.parent)
+    assert Path(win._recent()[0]) == tmp_path / "from here.pdf"
+
+
+def test_recent_files_list_each_file_once_and_saved_copies_too(win, tmp_path):
+    path = tmp_path / "Some file.pdf"
+    path.write_bytes(standard())
+    win.open(str(path))
+    win.open(str(path).replace("\\", "/").upper())
+    assert [Path(p).name.lower() for p in win._opened()].count("some file.pdf") == 1
+    click(win, "March")
+    win.edit.field.setText("April")
+    assert win.save(str(tmp_path / "copy.pdf"))
+    assert Path(win._opened()[0]) == tmp_path / "copy.pdf" == win.doc.path
+    assert "some file.pdf" in [Path(p).name.lower() for p in win._others()]
+
+
+def test_recent_files_on_a_missing_drive_come_back(win, tmp_path):
+    away = tmp_path / "away.pdf"
+    win.settings.setValue("recent", [str(away)])
+    show(win, tmp_path, standard())
+    assert str(away) not in win._recent()
+    away.write_bytes(standard())
+    assert str(away) in win._recent()
+
+
+def crash(win):
+    """End a window the way a power cut does: nothing is tidied up."""
+    win.keeper.write()
+    win.keeper.job.join()
+    kept = win.keeper.file
+    win.keeper.lock.unlock()
+    win.keeper.timer.stop()
+    win.keeper.doc = win.keeper.file = None
+    win.doc = None
+    return kept
+
+
+def change_a_line(win, text="Statement for April"):
+    click(win, "March")
+    win.edit.field.selectAll()
+    QTest.keyClicks(win.edit.field, text)
+    assert win.edit.finish()
+
+
+def test_unsaved_changes_survive_a_crash(win, monkeypatch):
+    settings, path, k = win.settings, win.doc.path, win.keeper
+    assert not k.timer.isActive()
+    change_a_line(win)
+    assert k.timer.isActive()
+    wanted = win.doc.data
+    other = Window(settings)
+    k.write()
+    k.job.join()
+    assert not other.keeper.left()              # that window is still open
+    kept = crash(win)
+    w = Window(settings)
+    w.show()
+    try:
+        texts = [x.text() for x in w.start.kept.findChildren(Elided)]
+        assert len(texts) == 1 and texts[0].startswith("a.pdf, today at ")
+        restore, delete = w.start.kept.findChildren(QPushButton)
+        assert restore.accessibleName() == "Restore the changes to a.pdf"
+        restore.click()
+        assert w.doc.path == path and w.doc.data == wanted and w.save_btn.isEnabled()
+        assert "are back" in w.status.text() and w.keeper.file == kept and kept.exists()
+        assert w.save() and not kept.exists()
+        assert "April" in Document.open(path).page_text(0).lines[0].text
+    finally:
+        w.doc = None
+        w.close()
+        other.close()
+
+
+@pytest.mark.parametrize("answer", ["Restore them", "Delete them", "Cancel"])
+def test_opening_a_file_asks_about_its_unsaved_changes(win, monkeypatch, answer):
+    settings, path = win.settings, win.doc.path
+    change_a_line(win)
+    kept = crash(win)
+    seen = boxes(monkeypatch, answer)
+    w = Window(settings)
+    w.show()
+    try:
+        w.open(str(path))
+        assert len(seen) == 1 and "a.pdf" in seen[0]
+        if answer == "Cancel":
+            assert w.doc is None and kept.exists()
+        else:
+            assert ("April" in w.doc.page_text(0).lines[0].text) == (answer == "Restore them")
+            assert kept.exists() == (answer == "Restore them")
+    finally:
+        w.doc = None
+        w.close()
+
+
+def test_nothing_is_kept_once_the_changes_are_gone(win, monkeypatch):
+    k = win.keeper
+
+    def keep():
+        change_a_line(win)
+        k.write()
+        k.job.join()
+        assert k.file.exists()
+        return k.file
+    file = keep()
+    win.undo()
+    assert not file.exists() and not list(k.folder.iterdir())
+    file = keep()
+    boxes(monkeypatch, "Discard changes")
+    win.open(str(win.doc.path))
+    assert not file.exists() and not win.doc.modified
+    file = keep()
+    assert win.close() and not list(k.folder.iterdir())
+
+
+def test_a_place_that_cannot_be_written_does_not_stop_the_work(win, tmp_path):
+    (tmp_path / "taken").write_text("a file, not a folder")
+    win.keeper.folder = tmp_path / "taken"
+    change_a_line(win)
+    win.keeper.write()
+    assert win.keeper.file is None and win.doc.modified and win.keeper.left() == []
+
+
+def test_changes_to_a_missing_file_say_so(win, tmp_path):
+    settings, path = win.settings, win.doc.path
+    change_a_line(win)
+    kept = crash(win)
+    path.unlink()
+    w = Window(settings)
+    w.show()
+    try:
+        w.start.kept.findChildren(QPushButton)[0].click()
+        assert w.doc is None and "a.pdf is not there" in w.start.message.text()
+        assert kept.exists()
+    finally:
+        w.close()
+
+
+def test_deleting_unsaved_changes_asks_first(win, monkeypatch):
+    settings = win.settings
+    change_a_line(win)
+    kept = crash(win)
+    w = Window(settings)
+    w.show()
+    try:
+        for answer, there in (("Keep them", True), ("Delete them", False)):
+            said = boxes(monkeypatch, answer)
+            w.start.kept.findChildren(QPushButton)[1].click()
+            assert "a.pdf" in said[0] and kept.exists() == there
+            assert w.start.kept.isVisible() == there
+    finally:
+        w.close()
+
+
+@pytest.fixture
+def no_fonts(monkeypatch):
+    """No complete copy of any font, so a letter that the file lacks is refused."""
+    monkeypatch.setattr(fonts, "_known", {})
+    monkeypatch.setattr(fonts, "installed_faces", lambda family: [])
+    monkeypatch.setattr(fonts, "_own_fonts", lambda: {})
+
+
+@pytest.mark.skipif(not ARIAL.exists(), reason="needs Arial")
+@pytest.mark.parametrize("typed", ["9", "99 9", " 9"])
+def test_a_line_whose_only_letters_are_refused_can_be_drawn(win, tmp_path, no_fonts, typed):
+    """Nothing visible is left of the line then, and drawing it must not fail over and over."""
+    show(win, tmp_path, arial_pdf("6", "word"))
+    click(win, "6")
+    f = win.edit.field
+    f.selectAll()
+    QTest.keyClicks(f, typed)
+    QTest.qWait(80)
+    assert "“9”" in win.edit.message.text() and win.edit.canvas.draft
+    win.edit.canvas.grab()
+    QTest.keyClick(f, Qt.Key.Key_Escape)
+    assert not win.doc.modified and not win.edit.canvas.active
+
+
+def test_an_error_while_drawing_is_told_once_and_does_not_block(win, monkeypatch):
+    c, told = win.edit.canvas, []
+    monkeypatch.setattr(sys, "excepthook", lambda *e: told.append(e))
+    click(win, "March")
+    with monkeypatch.context() as m:
+        m.setattr(c, "edges", lambda: [][0])
+        for _ in range(4):
+            c.viewport().repaint()
+            QTest.qWait(20)
+        assert len(told) == 1 and told[0][0] is IndexError
+    QTest.qWait(20)
+    c.viewport().repaint()
+    QTest.keyClicks(win.edit.field, "X")
+    assert win.edit.finish() and win.doc.modified and len(told) == 1
+
+
+@pytest.mark.skipif(not ARIAL.exists(), reason="needs Arial")
+def test_typing_never_goes_into_another_line_than_the_one_clicked(win, tmp_path, no_fonts):
+    with pikepdf.open(io.BytesIO(arial_pdf("Total 2024", "word"))) as pdf:
+        page = pdf.pages[0]
+        page.Contents = pdf.make_stream(page.Contents.read_bytes()
+                                        + b" " + page.Contents.read_bytes().replace(b"150", b"90"))
+        buf = io.BytesIO()
+        pdf.save(buf)
+    show(win, tmp_path, buf.getvalue())
+    e, c = win.edit, win.edit.canvas
+    first, second = win.doc.page_text(0).lines
+
+    def press(line):
+        q = c.quad(0, line, line.x0, line.x0 + 1).boundingRect().center()
+        QTest.mouseClick(c.viewport(), Qt.MouseButton.LeftButton, pos=QPoint(int(q.x()), int(q.y())))
+    press(first)
+    e.field.setText("Total Q")
+    press(second)
+    assert c.active == (0, first.index) and "Finish this line first" in e.message.text()
+    press(second)
+    assert e.message.text().count("Finish this line first") == 1 and "“Q”" in e.message.text()
+    e.canvas.setFocus()
+    QTest.keyClicks(c, "42")
+    assert e.field.text() == "Total Q" and "Finish the marked line first" in win.status.text()
+    QTest.keyClick(c, Qt.Key.Key_Escape)
+    assert not c.active and not win.doc.modified
+    press(second)
+    assert c.active == (0, second.index)
+    e.cancel()
+
+
+def test_imitated_bold_is_not_called_missing(win):
+    win.open(str(Path(__file__).parent / "data" / "bold-as-shapes.pdf"))
+    line = click(win, "Room 12")
+    why = win.doc.can_style(0, line.index, 0, 4, bold=True)
+    assert "drawn as shapes" in why and "This PDF has no bold" not in why
+    win.edit.cancel()
+
+
+def test_the_table_border_that_a_line_crosses_is_named(win, tmp_path):
+    show(win, tmp_path, raw_pdf(b"BT /F1 12 Tf 60 100 Td (1,250.00) Tj ET 130 90 1 30 re f"))
+    click(win, "1,250")
+    win.edit.field.setText("987,654,321.00")
+    win.edit._preview()
+    assert win.edit.message.text() == "This now crosses the border beside it. Shorten it."
+    assert win.edit.finish()
+    win.edit.check_now()
+    assert win.status.text() == "The line you just changed crosses the border beside it."
+
+
+def test_undo_works_right_after_replacing_all(win):
+    e = win.edit
+    e.find_field.setText("March")
+    assert wait(lambda: e.hits and not e.looking)
+    e.with_field.setText("April")
+    e.all_btn.setFocus()
+    e.replace_all()
+    assert win.doc.modified and e.canvas.hasFocus()
+    QTest.keyClick(e.canvas, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
+    assert not win.doc.modified
+    win.redo()
+    e.page_box.setFocus()
+    QTest.keyClick(e.page_box, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
+    assert not win.doc.modified
+    win.redo()
+    assert win.doc.modified
+    # Also from the page number, where there is never any typing worth undoing.
+    e.page_box.setFocus()
+    e.page_box.insert("1")
+    for where, taken in ((e.page_box, False), (e.with_field, True)):
+        where.setFocus()
+        if taken:
+            QTest.keyClicks(where, "x")
+        k = QKeyEvent(QEvent.Type.ShortcutOverride, Qt.Key.Key_Z,
+                      Qt.KeyboardModifier.ControlModifier)
+        k.ignore()
+        QApplication.sendEvent(where, k)
+        assert k.isAccepted() is taken
+    e.page_box.setFocus()
+    QTest.keyClick(e.page_box, Qt.Key.Key_Escape)
+    assert e.canvas.hasFocus() and e.page_box.text() == "1"
+
+
+def test_the_list_of_matches_follows_the_current_one(win, tmp_path):
+    lines = b" ".join(b"BT /F1 6 Tf %d %d Td (word %d) Tj ET" % (20 + 60 * (i % 6), 190 - 3 * (i // 6), i)
+                      for i in range(330))
+    e = show(win, tmp_path, raw_pdf(lines))
+    e.find_field.setText("word")
+    assert wait(lambda: e.hits and not e.looking)
+    assert e.results.count() == 200 and e.results.currentRow() == 0
+
+    def fits():
+        h = e.results.currentItem().data(Qt.ItemDataRole.UserRole)
+        assert h == e.at and e.results.visualItemRect(e.results.currentItem()).intersects(
+            e.results.viewport().rect())
+    for _ in range(205):
+        e.find_next()
+    assert e.count.text() == "206 of 330"
+    fits()
+    e.find_next(-1)
+    fits()
+    for _ in range(206):
+        e.find_next(-1)
+    assert e.count.text() == "329 of 330"       # around the start and on from the end
+    fits()
+
+
+def test_help_fits_on_a_small_screen(win, monkeypatch):
+    from samesamepdf.ui import help as page
+    monkeypatch.setattr(QScreen, "availableGeometry", lambda _: QRect(0, 0, 853, 432))
+    box = page.Help(win)
+    box.show()
+    QTest.qWait(30)
+    assert box.width() <= 853 and box.height() <= 432
+    for i in range(3):
+        box.turn_to(i)
+        assert box.rect().contains(box.close_btn.geometry())
+        QTest.qWait(30)
+        area = box.findChild(QScrollArea)
+        assert area.horizontalScrollBar().maximum() == 0        # the words wrap
+    box.close()
+
+
+def test_a_line_that_is_as_it_was_is_no_change(win):
+    line = click(win, "March")
+    win.edit.field.setText("Something else")
+    assert win.edit.finish() and win.edit.changes.count() == 1
+    click(win, "Something else")
+    win.edit.field.setText(line.text)
+    assert win.edit.finish()
+    assert win.edit.changes.count() == 0 and win.edit.changes_title.text() == "Changes"
+    win.undo()
+    assert win.edit.changes.count() == 1
+
+
+def test_what_an_import_would_do_follows_the_file(win, tmp_path):
+    other = Document(with_xmp(standard()))
+    M.set_field(other, next(r for r in M.rows(M.read(other)) if r.key == "Author"), "Bo")
+    other.save(tmp_path / "other.pdf")
+    m = win.meta
+    M.change(win.doc, {"Title": "Changed title"})
+    win._changed()
+    win.show_tab(2)
+    m.load_source(tmp_path / "other.pdf")
+
+    def shown():
+        return {it.text(0): (it.text(1), it.checkState(0) == Qt.CheckState.Checked)
+                for _, it in m._items() if not it.isHidden()}
+    assert shown()["Title"] == ("Changed title", True) and shown()["Author"][1]
+    next(it for _, it in m._items() if it.text(0) == "Author").setCheckState(
+        0, Qt.CheckState.Unchecked)
+    win.undo()
+    assert m.currentIndex() == 1 and shown()["Title"] == ("Sample", True)
+    assert not shown()["Author"][1]     # what was unticked stays so
+    # Nothing is left to import once the files agree.
+    M.import_fields(win.doc, m.source, list(m.plan))
+    m.reload()
+    assert m.currentIndex() == 0 and "same metadata" in m.message.text()
+
+
+def test_the_changes_stay_in_sight_in_a_low_window(win):
+    e = win.edit
+    win.resize(780, 560)
+    e.find_field.setText("centred")
+    assert wait(lambda: e.count.text() not in ("", "Searching…"))
+    assert len(e.rows) < 2 and e.ledger.isVisibleTo(e)
+    e.find_field.setText("e")
+    assert wait(lambda: len(e.rows) > 1)
+    assert not e.ledger.isVisibleTo(e)      # the list of matches needs the room
+    e.dismiss()
+    e.find_field.clear()
+    assert e.ledger.isVisibleTo(e)
+
+
+def test_arrow_keys_pass_over_the_headings_of_the_metadata(win, tmp_path):
+    show(win, tmp_path, with_xmp(standard()))
+    win.show_tab(2)
+    t = win.meta.table
+    rows = [t.topLevelItem(g).child(k) for g in range(t.topLevelItemCount())
+            for k in range(t.topLevelItem(g).childCount()) if not t.topLevelItem(g).isHidden()]
+    assert t.topLevelItemCount() > 1
+    t.setCurrentItem(rows[0], 1)
+    for it in rows[1:]:
+        QTest.keyClick(t, Qt.Key.Key_Down)
+        assert t.currentItem() is it
+    QTest.keyClick(t, Qt.Key.Key_Down)
+    assert t.currentItem() is rows[-1]
+    for it in rows[-2::-1]:
+        QTest.keyClick(t, Qt.Key.Key_Up)
+        assert t.currentItem() is it
+    QTest.keyClick(t, Qt.Key.Key_Up)
+    assert t.currentItem() is rows[0]
+
+
+def test_file_choosers_start_beside_the_open_file(win, tmp_path, monkeypatch):
+    from samesamepdf.ui import metadata_view
+    show(win, tmp_path, with_xmp(standard()))
+    asked = []
+
+    def chosen(_parent, title, start="", *_):
+        asked.append((title, Path(start)))
+        return "", ""
+    monkeypatch.setattr(metadata_view.QFileDialog, "getOpenFileName", chosen)
+    monkeypatch.setattr(metadata_view.QFileDialog, "getSaveFileName", chosen)
+    m, folder = win.meta, win.doc.path.parent
+    for ask in (m.choose_source, m.apply_template, m.save_template, m.export):
+        ask()
+    assert len(asked) == 4
+    assert all(p == folder or p.parent == folder for _, p in asked)
+
+
+def test_the_bold_button_stays_pressed_for_new_letters_that_look_bold(win, tmp_path):
+    show(win, tmp_path, SAMPLE)
+    e = win.edit
+    line = win.doc.page_text(0).lines[0]
+    e.select(0, line.index)
+    bold = e.bar.styles["bold"]
+
+    def pressed(at):
+        e.field.setCursorPosition(at)
+        assert wait(lambda: not e.timer.isActive())
+        e._show_styles()
+        return bold.isChecked()
+    assert pressed(1)
+    e.field.setSelection(0, len(e.field.text().split()[0]))
+    e.field.insert("Eight")
+    assert pressed(2) and pressed(len(e.field.text()) - 1)
+
+
+def test_a_change_that_runs_into_other_text_is_marked_in_the_list(win, tmp_path):
+    show(win, tmp_path, raw_pdf(b"BT /F1 12 Tf 40 200 Td (Total amount) Tj 90 0 Td (1,250.00) Tj ET"))
+    e = win.edit
+
+    def change(row, new):
+        e.select(0, next(ln.index for ln in win.doc.page_text(0).lines if row in ln.text))
+        e.field.selectAll()
+        e.field.insert(new)
+        assert e.finish()
+
+    def marked():
+        return ["Runs into other text" in e.changes.item(i).data(HTML)
+                for i in range(e.changes.count())]
+    change("Total", "Total amount with every tax")
+    assert marked() == [True]
+    change("1,250", "99.00")
+    assert marked() == [True, False]
+    change("99.00", "")                     # nothing is in its way any more
+    assert marked() == [False, False]
+    win.undo()
+    assert marked() == [True, False]
+    change("Total", "Total due")
+    assert not any(marked())
+
+
+def test_page_stays_readable_on_a_small_screen(win, tmp_path):
+    """A display of 1366 x 768 at 150 % leaves 910 pixels for the window."""
+    win.show_tab(1)
+    e, size = win.edit, win.size()
+    try:
+        win.resize(910, 520)
+        assert wait(lambda: win.width() == 910)
+        QTest.qWait(50)
+        assert win.doc.page_count > 1 and not e.thumbs.isVisible()
+        assert e.canvas.viewport().width() > 600
+        win.resize(1200, 760)
+        assert wait(lambda: e.thumbs.isVisible())
+    finally:
+        win.resize(size)
+
+
+def test_changed_lines_of_a_paragraph_share_one_frame(win):
+    """A frame around each line would run through the text of the next one."""
+    from samesamepdf.ui.check_view import _frames, _together
+    line = (100, 700, 400, 712)
+    below, shorter, far = (100, 687, 420, 699), (100, 674, 250, 686), (100, 500, 300, 512)
+    place = [(x0, 800 - y1, x1, 800 - y0) for x0, y0, x1, y1 in (line, below, shorter, far)]
+    assert len(_frames(place).toSubpathPolygons()) == 2
+    assert len(_frames(place[:1] + place[3:]).toSubpathPolygons()) == 2
+    assert _together(line, [line, below, shorter, far]) == (100, 674, 420, 712)
+    assert _together(far, [line, below, shorter, far]) == far
+    assert _together(line, []) == line

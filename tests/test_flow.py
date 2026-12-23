@@ -3,6 +3,7 @@ import io
 import pikepdf
 import pytest
 from conftest import paragraphs, raw_pdf
+from test_follow import wide as width_of
 
 from samesamepdf import flow
 from samesamepdf.document import Document
@@ -50,7 +51,7 @@ def test_extra_words_flow_into_the_next_lines(justify):
 def test_no_room_changes_nothing():
     doc = Document(paragraphs())
     base = doc.data
-    with pytest.raises(EditError, match="no room"):
+    with pytest.raises(EditError, match="one more line"):
         doc.edit_flow(0, 0, "word " * 60)
     assert doc.data == base and not doc.undo_stack and not doc.modified
 
@@ -163,7 +164,7 @@ def test_the_last_line_does_not_stick_out():
     try:
         doc.edit_flow(0, 0, lines[0].replace("met on", "met up on"))
     except EditError as exc:
-        assert "no room" in str(exc) and doc.data == doc.base
+        assert "one more line" in str(exc) and doc.data == doc.base
     else:
         assert max(_ink(ln)[1] for ln in doc.page_text(0).lines) <= 285.6
 
@@ -256,3 +257,51 @@ def test_a_broken_structure_does_not_get_in_the_way():
     pdf.save(out)
     doc = Document(out.getvalue())
     assert len(flow.paragraph(doc.page_text(0).lines, 0)[0]) == 1
+
+
+def cell(rules: bytes) -> Document:
+    text = b"BT /F1 12 Tf 60 100 Td (Total) Tj 100 0 Td (1,250.00) Tj ET "
+    return Document(raw_pdf(text + rules))
+
+
+@pytest.mark.parametrize("rules, told", [
+    (b"150 90 1 30 re f 230 90 1 30 re f", True),           # thin boxes, as browsers and Word draw
+    (b"0.5 w 150 90 m 150 120 l S 230 90 m 230 120 l S", True),
+    (b"150 90 1 30 re f 330 90 1 30 re f", False),          # far enough away
+    (b"150 90 100 0.8 re f", False),                        # a rule under the text, not beside it
+    (b"230 130 1 30 re f", False),                          # beside another row
+    (b"195 100 1.2 9 re f", False)])                        # part of the text, as a drawn letter is
+def test_text_that_crosses_the_border_of_its_cell_is_told(rules, told):
+    d = cell(rules)
+    pt = d.page_text(0)
+    i = next(ln.index for ln in pt.lines if "1,250" in ln.text)
+    assert not flow.crosses(d, pt, pt.lines[i], i)
+    _, short = d.preview_text(0, i, "1,300.00")
+    _, long = d.preview_text(0, i, "987,654,321.00")
+    assert not flow.crosses(d, pt, short.line, i) and flow.crosses(d, pt, long.line, i) is told
+    _, long = d.preview_text(0, i, "987,654,321.00", "right")
+    assert flow.crosses(d, pt, long.line, i) is (b"150 90 1 30" in rules or b"150 90 m" in rules)
+
+
+@pytest.mark.parametrize("space", [3, 13, 17, 28])
+def test_words_move_down_past_a_doubled_space(space):
+    data = paragraphs()
+    first = b"(The committee met on Tuesday to review the) Tj"
+    row = "The committee met on Tuesday to review the"
+    assert data.count(first) == 1
+    left = 40 + sum(width_of(c) for c in row[:space])
+    # The same space once more, by itself: nothing to see, but some programs write it.
+    more = b" ET BT /F1 12 Tf 1 0 0 1 %.3f 260 Tm ( ) Tj ET BT /F1 12 Tf 14 TL 40 260 Td " % left
+    with pikepdf.open(io.BytesIO(data)) as pdf:
+        page = pdf.pages[0]
+        old = page.Contents.read_bytes()
+        page.Contents.write(old.replace(first, first + more, 1))
+        out = io.BytesIO()
+        pdf.save(out)
+    doc = Document(out.getvalue())
+    assert any(c.copies for c in doc.page_text(0).lines[0].chars)
+    words = " ".join(texts(doc)[:4]).split()
+    add_words(doc, False)
+    now = " ".join(texts(doc)[:4]).split()
+    assert now == " ".join(words).replace("on Tuesday", "on Tuesday and Friday").split()
+    assert compare(doc.base, doc.data, doc.state.touched).clean

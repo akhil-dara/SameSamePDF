@@ -480,7 +480,7 @@ def edit_line(doc, page_text: PageText, line: Line, new: str | None, align: str 
 
     pieces = {}
     for sid in {o.stream for o in ops}:
-        data = doc.stream_data(sid)
+        data = page_text.data(doc, sid)
         starts, edits = _reposition(page_text.chains, sid, data, targets, deleted, before, after)
         edits += _rewrite(page_text.ops[sid], data, targets, deleted, before, after, starts, ops)
         if edits:
@@ -516,6 +516,24 @@ def edit_line(doc, page_text: PageText, line: Line, new: str | None, align: str 
                       > _beyond(line, page_text.box) + 0.5, pages, pieces, track)
 
 
+def layer(line: Line, n: int) -> dict:
+    """The characters of a line that are drawn once more as part of its text, by their copies.
+
+    n: which of the copies. A space can lie on another one with no doubled word beside it. Then
+    nothing looks bolder, and what is typed there belongs on the page once.
+    """
+    last, before, after = False, [], []
+    for c in line.chars:
+        last = len(c.copies) > n if c.text.strip() else last
+        before.append(last)
+    last = False
+    for c in reversed(line.chars):
+        last = len(c.copies) > n if c.text.strip() else last
+        after.append(last)
+    return {c.copies[n]: c for c, a, b in zip(line.chars, before, reversed(after), strict=True)
+            if len(c.copies) > n and (a or b)}
+
+
 def _with_copies(line, placed, targets, deleted, before, after, font, gaps) -> dict:
     """Make the same changes in text that is drawn again beneath the line.
 
@@ -531,12 +549,14 @@ def _with_copies(line, placed, targets, deleted, before, after, font, gaps) -> d
             else:
                 targets[id(t)] = targets.get(id(c), c.x0) + t.x0 - c.x0
     for n in range(max((len(c.copies) for c in line.chars), default=0)):
-        real = {c.copies[n]: c for c in line.chars if len(c.copies) > n}
-        twin = Line([c.copies[n] if len(c.copies) > n else c for c in line.chars],
+        real = layer(line, n)
+        doubled = {id(c) for c in real.values()}
+        single = {id(c) for c in line.chars} - doubled
+        twin = Line([c.copies[n] if id(c) in doubled else c for c in line.chars],
                     line.angle, line.base)
         for i, j, what, news, host in placed:
             own, where, at = _news(twin, i, j, what, font, gaps)
-            if at not in real and len(host.copies) <= n:
+            if at not in real and (len(host.copies) <= n or id(host) in single):
                 continue                # here the text is drawn only once
             if at not in real or not isinstance(what, str) or len(own) != len(news) or (
                     font and at.op.res is not real[at].op.res):
@@ -586,7 +606,7 @@ def finish(doc, page_text: PageText, pieces: dict, moved: list) -> tuple[dict, l
         more[sid] = [e for e in more.get(sid, ()) if separate({sid: new}, {sid: [e]})]
     pieces = {sid: [*pieces.get(sid, ()), *more.get(sid, ()), *shapes.get(sid, ())]
               for sid in {*pieces, *more, *shapes}}
-    return {**rewritten(doc, pieces), **objects}, boxes, notes
+    return {**rewritten(doc, page_text, pieces), **objects}, boxes, notes
 
 
 def _marks_with(line: Line, targets: dict, deleted: set, kept_text: list, font):
@@ -610,11 +630,20 @@ def _marks_with(line: Line, targets: dict, deleted: set, kept_text: list, font):
             yield run, shift
 
 
-def rewritten(doc, pieces: dict) -> dict:
+def rewritten(doc, page_text: PageText, pieces: dict) -> dict:
     """Objects with these replacements made, given as stream number -> [(start, end, bytes)]."""
-    objects = {}
+    objects, pieces = {}, dict(pieces)
+    for sid, (head, before, at) in reversed(page_text.heads.items()):
+        if any(a < len(head) for a, _, _ in pieces.get(sid, ())):
+            # What changes begins in the part before, so all of it moves here.
+            if set(doc.drawn_by.get(sid, ())) != set(doc.drawn_by.get(before, ())):
+                raise EditError("Half of this text is also part of another page, which would be "
+                                "damaged.")
+            pieces[before] = [*pieces.get(before, ()), (at, len(page_text.data(doc, before)), b"")]
+        elif sid in pieces:
+            pieces[sid] = [(0, len(head), b""), *pieces[sid]]
     for sid, edits in pieces.items():
-        body, length = replace_stream(doc.obj(sid), splice(doc.stream_data(sid), edits))
+        body, length = replace_stream(doc.obj(sid), splice(page_text.data(doc, sid), edits))
         objects[sid] = body
         objects.update(length)
     return objects
@@ -983,7 +1012,7 @@ def _change_numbers(m, data, step, em, edits) -> tuple[float, float]:
             continue
         raw = data[s:e]
         old = number(raw)
-        places = max(len(raw.partition(b".")[2]), 2, math.ceil(math.log10(scale / (0.003 * em))))
+        places = max(len(raw.partition(b".")[2]), 2, math.ceil(math.log10(scale / (3e-5 * em))))
         text = b"%.*f" % (places, old + by)
         got.append(float(text) - old)
         new.append((s, e, text))
@@ -1128,14 +1157,15 @@ def complete_font(doc, font: F.Font, chars: list[str]) -> dict:
     chars = [ch for ch in chars if not ready[ch]]
     which = "it" if len(chars) == 1 else "them"
     who = f"{font.typeface} in this file has no “{'”, “'.join(chars)}”"
-    closed = f"{who}, and this font cannot take new letters. Word the text without {which}."
+    instead = f"Word the text without {which}."
+    closed = f"{who}, and this font cannot take new letters. {instead}"
     if font.program[0] is None:
-        raise EditError(f"{who}.", chars)
+        raise EditError(f"{who}. {instead}", chars)
     if not (font.desc if font.type0 else font.obj).is_indirect:
-        raise EditError(f"{who}, and {inside}.", chars)
+        raise EditError(f"{who}, and {inside}. {instead}", chars)
     copy, why = F.find_installed(font)
     if copy is None:
-        raise EditError(f"{who}, and {why}.", chars)
+        raise EditError(f"{who}, and {why}. {instead}", chars)
     full = copy.full
     cmap = full.getBestCmap()
     lacking = [c for c in chars if ord(c) not in cmap]
@@ -1146,7 +1176,7 @@ def complete_font(doc, font: F.Font, chars: list[str]) -> dict:
     if unsure:
         raise EditError(f"{who}. The versions of {font.typeface} on this computer draw "
                         f"“{'”, “'.join(unsure)}” differently, and the file does not tell which one "
-                        "is right.", unsure)
+                        f"is right. {instead}", unsure)
     if font.type0 and font.cmap:
         raise EditError(closed, chars)
 

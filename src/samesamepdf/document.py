@@ -11,6 +11,7 @@ import time
 import zlib
 from collections import Counter, OrderedDict
 from dataclasses import dataclass, field, replace
+from datetime import datetime
 from functools import cached_property, partial
 from pathlib import Path
 
@@ -234,6 +235,7 @@ class Signature:
 class Document:
     def __init__(self, data: bytes, path: str | None = None):
         self.path = Path(path) if path else None
+        self.seen = None            # when the file was written and how long it is, as known here
         self.repaired = False
         self.signed_ok = False      # the user agreed to change a signed file
         self._words = None          # (page -> how often each word is used, the file for PDFium)
@@ -264,6 +266,7 @@ class Document:
         self.saved_state = self.state
         self.saved_meta = None      # metadata of the file as it was last saved
         self.saved_as = None        # how it was saved, and its contents
+        self.stamped = None         # the modified date that saving has given the file
         self._opened = _Recent()    # lines of the pages as they were opened
         self._base = None           # the file as it was opened, when self.pdf has moved on
         # The open file with the changes it includes, and what has replaced its content since.
@@ -284,7 +287,19 @@ class Document:
 
     @classmethod
     def open(cls, path) -> Document:
-        return cls(Path(path).read_bytes(), str(path))
+        seen = _stamp(Path(path))
+        doc = cls(Path(path).read_bytes(), str(path))
+        doc.seen = seen
+        return doc
+
+    def changed_elsewhere(self) -> bool:
+        """Whether another program has written to the file since it was opened or saved here."""
+        try:
+            if self.seen is None or _stamp(self.path) == self.seen:
+                return False
+            return self.path.read_bytes() != (self.saved_as[1] if self.saved_as else self.base)
+        except OSError:
+            return False            # it is gone, and saving puts it back
 
     # -- current view
 
@@ -387,7 +402,9 @@ class Document:
 
     @property
     def modified(self) -> bool:
-        return self.state is not self.saved_state
+        """Whether the file differs from the saved one; taking everything back makes them alike."""
+        now, saved = self.state, self.saved_state
+        return now is not saved and (now.changes != saved.changes or now.dates_set != saved.dates_set)
 
     def page_text(self, index: int) -> PageText:
         if index not in self._text:
@@ -470,6 +487,18 @@ class Document:
             raise
         self.undo_stack.append(old)
         self.redo_stack.clear()
+
+    def adopt(self, state: Snapshot):
+        """Go on from changes that an earlier session left. Undo leads back to the file."""
+        self._require_editable()
+        old, view = self.state, self._view()
+        self.state = state
+        try:
+            self._refresh()
+        except Exception:
+            self._restore(view)
+            raise
+        self.undo_stack, self.redo_stack = [old], []
 
     def undo(self):
         if self.undo_stack:
@@ -693,6 +722,7 @@ class Document:
                 line = pt.lines[line_index] if line_index < len(pt.lines) else None
                 if line is None or line.text != text:
                     raise EditError("This line cannot be restyled without splitting it.")
+                self._not_drawn(page, line, start, end)
                 piece = edit.next_to_style(line, start, end, bold, italic)
                 if piece is None:
                     break
@@ -727,11 +757,22 @@ class Document:
                         bold=bold, italic=italic), page, place, text[start:end], text[start:end]))
         return notes
 
+    def _not_drawn(self, page: int, line, start: int, end: int):
+        """Refuse to restyle letters whose look does not come from a font."""
+        known, pos = drawn.drawings(self, self.page_text(page)), 0
+        for c in line.chars if known else ():
+            if start < pos + len(c.text) and pos < end and known.get(c):
+                raise EditError("These letters are drawn as shapes to look bold, without a bold "
+                                "font, so their style cannot be changed. New letters are drawn "
+                                "the same way.")
+            pos += len(c.text)
+
     def can_style(self, page: int, line_index: int, start: int, end: int, bold=None,
                   italic=None) -> str:
         """Why text cannot get this style, or an empty string if a font for it is in the file."""
         line = self.page_text(page).lines[line_index]
         try:
+            self._not_drawn(page, line, start, end)
             piece = edit.next_to_style(line, start, end, bold, italic)
             if piece:
                 self._styled_font(page, piece[2], piece[3], add=False)
@@ -768,6 +809,9 @@ class Document:
                     name = self._add_font(page, op, obj.objgen[0])
                 return self.fonts.get(self.pdf.get_object(obj.objgen)
                                       if obj.is_indirect else obj), name
+        if face[1] and not op.font.style[1] and self.thickened(page):
+            raise EditError("The bold text on this page is drawn as shapes, so the file has no bold "
+                            f"letters in {op.font.typeface} to use for other words.")
         kind = {(0, 0): "regular", (1, 0): "bold", (0, 1): "italic", (1, 1): "bold italic"}
         raise EditError(f"This PDF has no {kind[face[1], face[2]]} letters in {op.font.typeface}. "
                         "Adding them would put a new font in the file, so its look stays.")
@@ -1201,6 +1245,10 @@ class Document:
     def revisions(self) -> int:
         return self.raw.data.count(b"%%EOF") if self.raw else 1
 
+    def thickened(self, page: int) -> frozenset:
+        """The characters of a page that look bold although their font is not."""
+        return drawn.thickened(self, self.page_text(page))
+
     def pictured(self, page: int) -> frozenset:
         """Numbers of the lines of a page that are a picture with invisible text on it."""
         return drawn.pictured(self, self.page_text(page))
@@ -1250,11 +1298,12 @@ class Document:
 
     # -- saving
 
-    def output(self, mode: str = "same", touch_date: bool = True) -> bytes:
+    def output(self, mode: str = "same", touch_date: bool = True, when=None) -> bytes:
         """File contents to save.
 
         same:   changed objects are rewritten where they were, nothing is added
         append: the original bytes stay as they are and a revision is added
+        when:   the modified date, if not now
         """
         if not self.state.changes:
             return self.base
@@ -1263,9 +1312,10 @@ class Document:
             raise ReadOnly("This PDF is digitally signed. Save it as an added revision so the "
                            "signed version stays inside the file.")
         ch = self.state.changes
-        if touch_date and not self.state.dates_set:
+        when = when or _now() if touch_date else self.stamped
+        if when and not self.state.dates_set:
             from .metadata import touch_dates
-            ch = ch.with_(touch_dates(self))
+            ch = ch.with_(touch_dates(self, when))
         ident = self._new_id(ch)
         if ident:
             ch = ch.with_(trailer={b"/ID": ident})
@@ -1299,10 +1349,12 @@ class Document:
 
     def save(self, path=None, mode: str = "same", touch_date: bool = True) -> Path:
         """Write the file. The original stays the reference, so undo and checks still work."""
-        path = Path(path or self.path)
-        data = self.output(mode, touch_date)
+        path, when = Path(path or self.path), _now()
+        data = self.output(mode, touch_date, when)
         write_file(path, data)
-        self.path = path
+        if touch_date or not self.state.changes:    # what the file holds from now on
+            self.stamped = when if self.state.changes and not self.state.dates_set else None
+        self.path, self.seen = path, _stamp(path)
         self.saved_state, self.saved_as = self.state, ((mode, touch_date), data)
         from .metadata import read_pdf
         self.saved_meta = read_pdf(data)
@@ -1356,6 +1408,18 @@ def _visible(page) -> tuple:
     a, b = ((min(q[0], q[2]), min(q[1], q[3]), max(q[0], q[2]), max(q[1], q[3])) for q in (a, b))
     both = max(a[0], b[0]), max(a[1], b[1]), min(a[2], b[2]), min(a[3], b[3])
     return both if both[0] < both[2] and both[1] < both[3] else a
+
+
+def _now() -> datetime:
+    return datetime.now().astimezone().replace(microsecond=0)
+
+
+def _stamp(path: Path) -> tuple[int, int] | None:
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return stat.st_mtime_ns, stat.st_size
 
 
 def write_file(path: Path, data: bytes):

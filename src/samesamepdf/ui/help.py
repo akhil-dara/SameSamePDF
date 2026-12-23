@@ -4,14 +4,16 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QUrl
+from PySide6.QtCore import QSize, Qt, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QButtonGroup,
     QDialog,
+    QFrame,
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QScrollArea,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
@@ -25,17 +27,20 @@ SUPPORT = "https://buymeacoffee.com/akhildara1l"
 STEPS = (
     ("Change text", "Click a line on the page and type. Enter keeps the change, Esc puts the line "
                     "back. The new words keep the font, size and colour of the line."),
-    ("Bold and italic", "Select words in the line and press Ctrl+B or Ctrl+I."),
-    ("Find and replace", "Press Ctrl+F. You can replace one match or all of them."),
+    ("Bold and italic", "Select words in the line and press Ctrl+B or Ctrl+I. The file has to "
+                        "contain the bold or italic letters already."),
+    ("Find and replace", "Press Ctrl+F and type. You can replace one match or all of them."),
     ("Edit metadata", "The Metadata tab holds the title, author, dates and every other field. "
                       "Click a value to select it and press Enter to change it. Import copies fields "
                       "from another PDF."),
     ("See what changed", "The Check tab compares the file with how you opened it: look, text, "
-                         "structure and metadata. Hold F8 on a page to see the original."),
+                         "structure and metadata. Hold F8 on a page to see the original. The "
+                         "Changes list beside the page takes back any change by itself."),
     ("Save", "Save (Ctrl+S) writes your changes and leaves the rest of the file as it was. The arrow "
              "beside it saves under another name, or saves a copy of the original."))
-LIMITS = ("Scanned pages are pictures, so they have no text to edit. Encrypted files can be viewed, "
-          "but not changed. Editing a signed file makes its signature show as changed.")
+LIMITS = ("Scanned pages are pictures, so their text can be searched at most, not edited. Encrypted "
+          "files can be viewed, but not changed. Editing a signed file makes its signature show as "
+          "changed.")
 KEYS = (
     ("On the page", (
         ("Enter or F2", "Edit the match, the last line, or the first line in view"),
@@ -54,10 +59,18 @@ KEYS = (
         ("Ctrl+Enter", "Move extra words down"),
         ("Alt+Down", "Choose which side stays in place"))),
     ("Search", (
-        ("Ctrl+F", "Find"),
+        ("Ctrl+F, Ctrl+H", "Find, replace"),
         ("Enter or F3", "Next match"),
         ("Shift+Enter or Shift+F3", "Previous match"),
         ("Esc", "Back to the page"))),
+    ("Changes list", (
+        ("Enter", "Go to the change"),
+        ("Shift or Ctrl", "Select more than one"),
+        ("Delete", "Take back what is selected"))),
+    ("Metadata", (
+        ("Enter or F2", "Change the selected value"),
+        ("Left, Right", "Choose between document information and XMP"),
+        ("Delete", "Remove the field"))),
     ("File", (
         ("Ctrl+O", "Open"),
         ("Ctrl+S, Ctrl+Shift+S", "Save, Save as"),
@@ -105,7 +118,10 @@ class Help(QDialog):
         head.addStretch(1)
         self.tabs.idClicked.connect(self.turn_to)
         v.addLayout(head)
-        v.addWidget(self.pages, 1)
+        area = QScrollArea(widgetResizable=True)        # for screens with little room
+        area.setFrameShape(QFrame.Shape.NoFrame)
+        area.setWidget(self.pages)
+        v.addWidget(area, 1)
         self.close_btn = button("Close", slot=self.close)
         v.addLayout(row(
             button("Report a problem", icon="link", tip="Opens the project page in your browser",
@@ -113,6 +129,10 @@ class Help(QDialog):
             button("Website", icon="link", tip="Opens the project page in your browser",
                    slot=lambda: _open(HOME)),
             None, self.close_btn))
+        room = (parent or self).screen().availableGeometry().size()
+        want = self.pages.sizeHint() + QSize(76, 140)
+        self.resize(min(max(want.width(), 860), room.width() - 40),
+                    min(max(want.height(), 500), room.height() - 70))
 
     def turn_to(self, page: int):
         self.tabs.button(page).setChecked(True)
@@ -125,7 +145,7 @@ class Help(QDialog):
         g.setContentsMargins(0, 0, 0, 0)
         g.setHorizontalSpacing(20)
         g.setVerticalSpacing(12)
-        g.setColumnMinimumWidth(1, 660)
+        g.setColumnStretch(1, 100)      # as wide as is easy to read; what is left stays empty
         g.setColumnStretch(2, 1)
         top = Qt.AlignmentFlag.AlignTop
         for i, (name, what) in enumerate((*STEPS, ("Good to know", LIMITS))):
@@ -139,18 +159,19 @@ class Help(QDialog):
         halves = QHBoxLayout(w)
         halves.setContentsMargins(0, 0, 0, 0)
         halves.setSpacing(36)
-        for part in (KEYS[:1] + KEYS[3:], KEYS[1:3]):
+        for part in (KEYS[:1] + KEYS[4:], KEYS[1:4]):
             grid = QGridLayout()
             grid.setHorizontalSpacing(18)
             grid.setVerticalSpacing(7)
+            grid.setColumnStretch(1, 1)
             for name, keys in part:
                 if grid.count():
                     grid.setRowMinimumHeight(grid.rowCount(), 10)
                 grid.addWidget(label(name, "heading"), grid.rowCount(), 0, 1, 2)
                 for key, what in keys:
                     k = grid.rowCount()
-                    grid.addWidget(label(key), k, 0)
-                    grid.addWidget(label(what, "muted"), k, 1)
+                    grid.addWidget(label(key), k, 0, Qt.AlignmentFlag.AlignTop)
+                    grid.addWidget(_text(what, "muted"), k, 1)
             grid.setRowStretch(grid.rowCount(), 1)
             halves.addLayout(grid)
         return w

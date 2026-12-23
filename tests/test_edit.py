@@ -3,7 +3,7 @@ import io
 import numpy as np
 import pikepdf
 import pytest
-from conftest import ARIAL, arial_pdf, operators, resave, spaced, standard
+from conftest import ARIAL, arial_pdf, operators, raw_pdf, resave, spaced, standard
 
 from samesamepdf import metadata as M
 from samesamepdf import render
@@ -390,3 +390,26 @@ def test_text_that_several_pages_share_is_expected_to_change_on_all_of_them():
     assert set(doc.state.touched) == {0, 2}
     report = compare(doc.base, doc.output(), doc.state.touched)
     assert report.clean and {page for page, *_ in report.text_changes} == {0, 2}
+
+
+@pytest.mark.parametrize("size, matrix", [(1, b"11 0 0 11"), (11, b"1 0 0 1"), (1000, b".011 0 0 .011")])
+def test_what_follows_a_moved_word_stays_exactly_where_it_was(size, matrix):
+    """A page can place its text in units of any size, so rounding must not depend on them."""
+    unit = float(matrix.split()[0])
+    # The numbers have more digits in one place than in the next, as in many files.
+    moves = ((63, 0, b"official"), (34, 0, b"acts"), (-97, -20, b"The next line"), (90, 0, b"of it"))
+    rows = b" ".join(b"%.*f %.3f Td (%s) Tj" % (3 + k % 2, x / unit, y / unit, t)
+                     for k, (x, y, t) in enumerate(moves))
+    doc = Document(raw_pdf(b"BT /F1 %d Tf %.6f Tc " % (size, size * 0.00137) + matrix + b" 40 200 Tm (Of the many) Tj " + rows
+                           + b" ET"))
+
+    def places():
+        return {c.text: (c.op.base, c.x0) for ln in doc.page_text(0).lines if ln.index
+                for c in ln.chars if c.op}
+    line, before = doc.page_text(0).lines[0], places()
+    assert line.text == "Of the many official acts" and before
+    for new in ("Of the many formal acts", "Of the few official acts", "Of the many unofficial acts"):
+        doc.edit_text(0, 0, new)
+        assert doc.page_text(0).lines[0].text == new
+        for a, b in zip(places().values(), before.values(), strict=True):
+            assert a == pytest.approx(b, abs=2e-4)

@@ -64,7 +64,7 @@ def _shapes(doc, pt: PageText) -> list[Shape]:
         pt.shapes, data = [], {}
         for sid, start, end, ctm in pt.drawings:
             if sid not in data:
-                data[sid] = doc.stream_data(sid)
+                data[sid] = pt.data(doc, sid)
             pt.shapes += islice(_shapes_in(data[sid], sid, start, end, ctm),
                                 MOST_SHAPES - len(pt.shapes))
     return pt.shapes
@@ -241,7 +241,7 @@ def along(doc, pt: PageText, edits: list[Moved]) -> tuple[dict, dict, list, list
             boxes.append(_box(old))
             continue
         after = [_carry(axes, span, ends, p) for p in old]
-        change = _operands(doc.stream_data(shape.stream), shape, old, after)
+        change = _operands(pt.data(doc, shape.stream), shape, old, after)
         if change is None:
             notes.append("A line drawn under or over this text stays where it was.")
             continue
