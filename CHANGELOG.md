@@ -2,7 +2,7 @@
 
 Each release's notes are its section below, word for word.
 
-## Unreleased
+## 1.0.1
 
 **Fixed**
 

@@ -116,13 +116,13 @@ The files are not code-signed, so Windows SmartScreen can show a warning the fir
 with `SHA256SUMS.txt`, then choose **More info** and **Run anyway**:
 
 ```powershell
-Get-FileHash .\SameSamePDF-1.0.0-setup.exe
+Get-FileHash .\SameSamePDF-1.0.1-setup.exe
 ```
 
 For an unattended installation:
 
 ```powershell
-.\SameSamePDF-1.0.0-setup.exe /VERYSILENT /CURRENTUSER
+.\SameSamePDF-1.0.1-setup.exe /VERYSILENT /CURRENTUSER
 ```
 
 ## Quick start (from source)
