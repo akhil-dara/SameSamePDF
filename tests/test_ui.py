@@ -508,6 +508,7 @@ def test_a_custom_field_with_one_of_those_names_is_an_ordinary_one(win, tmp_path
 
 
 def test_the_table_also_says_what_the_file_is(win, tmp_path):
+    win.prefs["units"] = "mm"           # not what this computer is set to: in the USA it would be inches
     show(win, tmp_path, with_xmp(standard()))
     win.show_tab(2)
     t = win.meta.table
