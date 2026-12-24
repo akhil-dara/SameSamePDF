@@ -1,0 +1,59 @@
+name: Bug report
+description: Something does not work as it should
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Issues are public. Please do not attach private or confidential documents.
+        If the problem needs a file to show it, try one of the files in `samples/`, or name the program that made your PDF.
+        For a security problem, do not open an issue. The [security policy](https://github.com/akhil-dara/SameSamePDF/security/policy) says how to report it privately.
+  - type: input
+    id: version
+    attributes:
+      label: SameSamePDF version
+      description: Help › About in the app, or `samesamepdf-cli --version`.
+      placeholder: "1.0.1"
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: How was it installed?
+      options:
+        - Setup (.exe)
+        - Portable (.zip)
+        - From source (pip)
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version
+      placeholder: "Windows 11"
+  - type: textarea
+    id: steps
+    attributes:
+      label: What did you do?
+      description: The steps that lead to the problem, one per line.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What happened, and what did you expect?
+      description: Include the exact words of any message. A screenshot helps.
+    validations:
+      required: true
+  - type: input
+    id: producer
+    attributes:
+      label: Which program made the PDF?
+      description: The Metadata screen shows it under Creator and Producer ("Creator program" and "PDF producer" in version 1.0).
+  - type: checkboxes
+    id: private
+    attributes:
+      label: Before you send
+      options:
+        - label: Nothing I attached contains private or confidential content.
+          required: true
