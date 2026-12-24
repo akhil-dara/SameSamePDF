@@ -621,7 +621,13 @@ def _ends_open(work: Work, row: Row, low, high) -> bool:
         return False
     step = high[0] - low[0]
     next_ = [ln for ln in next_ if any(abs(a.base - ln.base - step) < 1.6 and _as_rows([a], [ln]) for a in row.lines)]
-    return len(next_) > 1 and not _followed(work, next_, row.lines, low, row.pitch)
+    if len(next_) < 2:
+        return False
+    if not _followed(work, next_, row.lines, low, row.pitch):
+        return True
+    # A note close below it, or the second line of a cell, looks like more. Then it is what a click on it finds.
+    last = _open_end(work, _plain(work, next_[0]), next_[0])
+    return last.ruled and any(_is_at(p, low) for p in last.pieces)
 
 
 def _followed(work: Work, own: list, above: list, high, pitch: float) -> bool:
@@ -2469,6 +2475,8 @@ class _Stripes:
             looks[k] = first and (first.font.name, round(first.height, 1), first.fill)
         near = sorted((k for k in fills if abs(k) < 5), key=lambda k: (abs(k), -k))
         coloured = [k for k in near if fills[k]]
+        if not coloured:
+            return              # a colour touches an edge of the row, but it is the background of no row
         known = list(range(min(coloured), max(coloured) + 1))
         for way in (1, -1):     # what stands above or below the table does not show how its rows look
             while (k := known[-1 if way > 0 else 0] + way) in near and self._in_table(k, way, known) is not False:

@@ -188,6 +188,8 @@ SameSamePDF never writes its own name into your file.
 - Short blocks of text in several columns, as in a leaflet, can look like a table if their lines stand at the same
   heights. The app then takes the lines at one height as a row. The list of changes names what was added or deleted,
   and *Undo* puts it back.
+- The last row of a table is the hardest to tell from a note below it. If some of its cells are empty, its colour can
+  stay as it was when a row comes or goes above it, and a new last row can come without the line that separates it.
 - If a new picture fills its space, the parts that are cut off are hidden, but they are still stored in the file.
 - Typing in scripts that need shaping, such as Hindi, Arabic and Hebrew, is not supported.
 - Missing letters can be added to embedded TrueType fonts only, and only when the same font is on your computer or

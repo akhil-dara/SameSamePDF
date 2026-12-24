@@ -12,6 +12,8 @@ from reportlab.pdfbase.pdfmetrics import stringWidth
 from test_objects import clean
 
 from samesamepdf import objects, render
+from samesamepdf import rows as finder
+from samesamepdf.arrange import Work
 from samesamepdf.document import Document
 from samesamepdf.edit import EditError
 
@@ -582,6 +584,48 @@ def test_the_first_row_brings_the_line_under_it(over, wrapped):
                 doc.undo()
 
 
+SMALL = {      # size of the text, from line to line of it, from a line to the text below and above it, widths of
+    # the line under the heading and of the one between the rows, how far away the note is, where it and the second
+    # column begin, rows
+    "three lines over two": (11, 16.5, 9.92, 4.42, (1.25, 0.75), 12, 46, 206, [
+        ["Care for the plants in the big / hall and in the garden behind / it", "50"],
+        ["News for the staff and letters / to the members of the club", "57"]]),
+    "one line over four": (10, 14, 10.2, 5.2, (1, 0.5), 18, 46, 176, [
+        ["Pens and ink", "Berlin"],
+        ["Three talks about the plan / for the next year, with / notes for all who could not / come", "Town library"]]),
+    "lines of one kind": (8, 9.2, 11.76, 7.76, (1, 1), 12, 40, 176, [
+        ["News for the staff and letters to / the members of the club", "995.00"], ["Training for two people", "477.50"]]),
+}
+
+
+def small_table(name, rows):
+    size, lead, over, under, widths, gap, at, second, _ = SMALL[name]
+    out = text(46, TOP + under, "Item", size, 2) + text(second, TOP + under, "Count", size, 2) + line(40, TOP, 275, TOP, widths[0])
+    y = TOP
+    for k, (words, count) in enumerate(rows):
+        parts = words.split(" / ")
+        out += line(40, y, 275, y, widths[1]) * (k > 0) + text(second, y - over, count, size)
+        out += "".join(text(46, y - over - lead * n, part, size) for n, part in enumerate(parts))
+        y -= over + lead * (len(parts) - 1) + under
+    return raw_pdf((out + text(at, y - gap - size, "Please pay within 14 days.", size)).encode())
+
+
+@pytest.mark.parametrize("name", SMALL)
+def test_a_note_close_below_a_table_of_two_rows_is_no_third_row(name):
+    """A heading with a line under it, two rows with a line between them, and a note that is nearer than the upper
+    row is high. The text under the line between the rows is a row all the same: it stands as the one above it does."""
+    rows = SMALL[name][-1]
+    doc = Document(small_table(name, rows))
+    for k, row in enumerate(rows):
+        for words in (row[0].split(" / ")[0], row[1]):
+            ln = next(ln for ln in doc.page_text(0).lines if ln.text.strip() == words)
+            for what, meant in (("add_row", [*rows[:k + 1], *rows[k:]]), ("remove_row", [r for r in rows if r is not row])):
+                doc.arrange(what, 0, line=(doc._place(0, ln.index), ln.text))
+                clean(doc)
+                assert not (where := differs(doc.output(), small_table(name, meant))), (what, words, where)
+                doc.undo()
+
+
 @pytest.mark.parametrize("first, last", [(True, False), (True, True), (False, True)])
 def test_the_last_rows_of_a_long_table_are_far_below_its_lines(first, last):
     """Such a table has two lines around its heading, and only one more after its last row."""
@@ -734,6 +778,27 @@ UNDER_A_LINE = {       # a page, and the text on it that is no last row of a tab
                        for k, w in enumerate(ENTRIES)) + text(40, TOP - 93, "Some words about it")
                + text(40, TOP - 107, "that go on here"), "Some words"),
 }
+
+
+@pytest.mark.parametrize("words", ["Two", "x2", "Three"])
+@pytest.mark.parametrize("lower", [9, 27])
+def test_a_coloured_strip_that_fits_no_row_does_not_stop_a_row_from_coming_or_going(words, lower):
+    """A narrow coloured strip between two cells begins at the upper edge of a row and ends somewhere in the rows
+    below it, as the border of a cell that is drawn as a filled box does. It is the background of no row."""
+    rows = [("One", "x1"), ("Two", "x2"), ("Three", "x3"), ("Four", "x4")]
+    plain = "".join(text(46, TOP - 13 - 20 * k, a) + text(166, TOP - 13 - 20 * k, b) for k, (a, b) in enumerate(rows))
+    doc = Document(raw_pdf(plain.encode()))
+    row = finder.find(Work(doc, 0), line=next(ln for ln in doc.page_text(0).lines if ln.text.strip() == "Two"))
+    strip = box(100, row.bottom - lower, 105, row.top + 0.5, "0.55 0.7 0.89 rg")
+    doc = Document(raw_pdf((strip + plain).encode()))
+    pick = next(ln for ln in doc.page_text(0).lines if ln.text.strip() == words)
+    for what in ("add_row", "remove_row"):
+        try:
+            doc.arrange(what, 0, line=(doc._place(0, pick.index), pick.text))
+        except EditError as exc:
+            assert str(exc)
+            continue
+        doc.undo()
 
 
 @pytest.mark.parametrize("below", [13, 15, 17])
