@@ -20,8 +20,9 @@
 </div>
 
 SameSamePDF is a free, open-source PDF editor for Windows 10 and 11. It edits the existing text and the metadata of a
-PDF in place, in the original font, and leaves the rest of the file as it was. Before you save, the Check screen
-compares your version with the original. It works offline, with no account and no uploads.
+PDF in place, in the original font, and leaves the rest of the file as it was. It can also add table rows, move lines
+and replace pictures. Before you save, the Check screen compares your version with the original. It works offline,
+with no account and no uploads.
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/akhil-dara/SameSamePDF/main/docs/images/demo.gif" alt="Editing a PDF in SameSamePDF: a number and a sentence are changed on the page, extra words move to the next line, and the Check screen lists what is different" width="100%">
@@ -53,13 +54,13 @@ Compare the checksum of the file with `SHA256SUMS.txt`. If they match, choose **
 do not, delete the file and download it again. To show the checksum:
 
 ```powershell
-Get-FileHash .\SameSamePDF-1.0.1-setup.exe
+Get-FileHash .\SameSamePDF-1.1.0-setup.exe
 ```
 
 **Install without questions.** For an unattended installation:
 
 ```powershell
-.\SameSamePDF-1.0.1-setup.exe /VERYSILENT /CURRENTUSER
+.\SameSamePDF-1.1.0-setup.exe /VERYSILENT /CURRENTUSER
 ```
 
 **Uninstall.** Remove SameSamePDF like any other app, under *Apps* in the Windows settings. To remove the portable
@@ -77,7 +78,9 @@ everything below.
 | **Bold, italic and alignment** | Bold and italic for a selection or a whole line, when the file contains that style of the font. Left, centred, right-aligned and justified lines keep their alignment. |
 | **Words that move together** | *Move extra words down* carries extra words into the paragraph's next lines. Underlines, highlights and links stay on their words. |
 | **Find and replace** | Across the whole document, with a preview, as one undo step. |
-| **PDF metadata editor** | Document information, which PDF readers show as the document properties, and XMP side by side: title, author, subject, keywords, creation and modified dates with time zones, software, identifiers and custom fields. |
+| **Table rows, lines and pictures** | Add or delete a table row with its text, lines and shading. Move, copy, resize or delete lines, boxes and pictures. Replace a picture with another image in the same place. *Options* offers other ways to make the last change, and *Settings* sets what happens by default. |
+| **PDF metadata editor** | Document information, which PDF readers show as the document properties, and XMP side by side: title, author, subject, keywords, creation and modified dates with time zones, software, identifiers and custom fields. Only what the file has is shown, and nothing is added or changed unless you do it. |
+| **File details** | Change the PDF version, text language and tagged mark. See the pages, page sizes, file size, fonts, encryption, forms, signatures, attachments and earlier versions that are still in the file. |
 | **Copy metadata from another PDF** | Compare with another PDF, pick the fields, and copy the values exactly as they are stored. |
 | **Templates and batches** | Save a set of fields and apply it to many files in one command. |
 | **Remove all metadata** | Saves a copy without metadata, checks it, and lists anything that is still in it. |
@@ -89,23 +92,39 @@ everything below.
 ## Edit existing text in a PDF in its original font
 
 Open a PDF in SameSamePDF, click any text and type. New text takes the font, size, colour and spacing of the line it
-is in, so a corrected word, number or date looks like the text around it. A bar shows the font and size of the line.
-Every change is listed beside the page and can be taken back on its own, or several at once. After every change, the
-app compares the page with how it looked before that change.
+is in, so a corrected word, number or date looks like the text around it. A small bar shows the font and what can be
+done with the line. Every change is listed beside the page and can be taken back on its own, or several at once,
+unless a later change builds on it. After every change, the app compares the page with how it looked before that
+change.
 
 <p align="center"><img src="https://raw.githubusercontent.com/akhil-dara/SameSamePDF/main/docs/images/edit.png" alt="Editing a line of text in a PDF: the bar shows the font and size of the line, and a list beside the page shows three changes" width="100%"></p>
+
+## Add table rows, move lines and replace pictures
+
+SameSamePDF also changes what is drawn on a page: table rows, lines, boxes and pictures. Click a line, a box or a
+picture to select it. Drag it or press the arrow keys to move it, hold `Ctrl` while you drag to copy it, and pull a
+corner to resize it. It lines up with what is around it. To select several things, draw a frame around them from an
+empty place. In a table, *Add row below* puts a copy of the row under it, ready to be typed over, and moves down what
+follows. Where a table has no lines between its rows, the app takes only the text that is surely one row. If the
+spacing of the text suggests a larger row, *Options* offers *The whole row*. To replace a picture in a PDF, drop the
+new image on it or paste it. It keeps the place of the old one.
+
+<p align="center"><img src="https://raw.githubusercontent.com/akhil-dara/SameSamePDF/main/docs/images/objects.png" alt="A selected picture in a PDF with Replace and Duplicate buttons, above a table to which a row was added" width="100%"></p>
 
 ## Edit PDF metadata: document properties and XMP
 
 SameSamePDF is also a PDF metadata editor. A PDF can store the same facts in two places: the document information,
 which PDF readers show as the document properties, and XMP. SameSamePDF shows both, marks where they disagree, and
 changes them together or one at a time: the title, author, subject and keywords, the creation date and the modified
-date, the programs that made the file, identifiers and custom fields.
+date, the programs that made the file, identifiers and custom fields. The XMP column appears only if the file has XMP,
+and a field that the file does not have is not listed.
 
-Dates can be typed in ordinary words or numbers, such as `12 March 2026 14:30`. If you type no time zone, the date
-keeps the one it had, or gets that of your computer if it had none.
+Dates can be typed in ordinary words or numbers, such as `12 March 2026 14:30`. They are stored the way the file
+writes its dates, in the file's time zone. The PDF version, the text language and the mark that says a file is tagged
+can be changed too. Facts that follow from the contents, such as the pages, page size and fonts, are listed below
+them.
 
-<p align="center"><img src="https://raw.githubusercontent.com/akhil-dara/SameSamePDF/main/docs/images/metadata.png" alt="The PDF metadata editor: document information and XMP side by side, with title, author, keywords and dates" width="100%"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/akhil-dara/SameSamePDF/main/docs/images/metadata.png" alt="The PDF metadata editor: document information and XMP side by side, with title, dates, PDF version and language" width="100%"></p>
 
 ### Copy metadata from one PDF to another
 
@@ -130,9 +149,11 @@ For a checksum that matches the saved file, save the PDF first and then the repo
 
 <p align="center"><img src="https://raw.githubusercontent.com/akhil-dara/SameSamePDF/main/docs/images/check.png" alt="The Check screen compares the edited PDF with the original: a list of changes, with before and after pictures of a changed number" width="100%"></p>
 
-## Dark mode
+## Dark mode and settings
 
-The app follows the light or dark setting of Windows.
+The app follows the light or dark setting of Windows, or the one you choose. *Settings* also holds the unit of length,
+the zoom a file opens with, how far an arrow key moves something, and how files are saved. Every setting takes effect
+immediately, and one button restores the defaults.
 
 <p align="center"><img src="https://raw.githubusercontent.com/akhil-dara/SameSamePDF/main/docs/images/dark.png" alt="SameSamePDF in dark mode with a PDF open for editing" width="100%"></p>
 
@@ -140,24 +161,39 @@ The app follows the light or dark setting of Windows.
 
 Apart from your edits, a saved file can differ from the original in these ways:
 
-- The modified date, if the file has one. Type another date under Metadata and that date is kept, or turn the
-  update off in the Save menu.
 - The second half of the file's `/ID`, which the PDF standard reserves for telling versions apart.
 - The lengths and positions that point at the changed parts.
 - Fast web view data goes out of date in files that have it. PDF readers then ignore it.
 - A damaged file is rebuilt when it is opened, and the app says so.
 
+Metadata that you do not change stays as it is, the modified date included. If you want a save to set the
+modified date to the current time, turn that on in the Save menu, or use `--update-date` on the command line. It
+never adds a date to a file that has none.
+
 SameSamePDF never writes its own name into your file.
 
 ## Limitations
 
-- It edits existing lines of text. It does not fill in forms or add text boxes, images, pages or comments.
-- Words move within the existing lines of a paragraph. It does not add lines or push content to another page.
+- New text goes into existing lines, copies of them, or new table rows. SameSamePDF does not fill in forms or add
+  empty text boxes, pages or comments. A new picture can only replace one that is already there.
+- Words move within the existing lines of a paragraph. It does not add lines to a paragraph or push content to another
+  page. A new table row needs room on the page.
+- Some things cannot be moved or copied, for example text and boxes that are filled with a gradient. Content that a
+  page draws several times from one shared block cannot be changed. The app says why.
+- A table row cannot be added or deleted if text that runs from top to bottom stands in or below it. If the row colours
+  of a table cannot keep alternating, a new row gets the colour of the row it was copied from, and the app says so.
+- A table without lines between its rows shows them only by how its text is spaced. There the app takes the text that
+  is surely one row, which can be a single line. The button then reads *Line* and not *Row*. The larger row that
+  *Options* offers is a guess from the spacing, and on a page that is no table it can take too much.
+- Short blocks of text in several columns, as in a leaflet, can look like a table if their lines stand at the same
+  heights. The app then takes the lines at one height as a row. The list of changes names what was added or deleted,
+  and *Undo* puts it back.
+- If a new picture fills its space, the parts that are cut off are hidden, but they are still stored in the file.
 - Typing in scripts that need shaping, such as Hindi, Arabic and Hebrew, is not supported.
 - Missing letters can be added to embedded TrueType fonts only, and only when the same font is on your computer or
   among the [fonts that come with the app](src/samesamepdf/typefaces/README.md). Otherwise, you can type the
   letters that the file already contains. If only another version of the font is available, the app says so.
-- Scanned pages are pictures and have no text to edit. Very large scans can take several seconds to draw.
+- Text on scanned pages is part of a picture and cannot be edited. Very large scans can take several seconds to draw.
 - Encrypted files open for viewing only.
 - Editing a signed file makes its signature show as changed.
 
@@ -187,24 +223,25 @@ with.
 
 No. SameSamePDF rewrites only the instructions that draw what you edit. It does not convert the PDF or lay the page out
 again. If a line gets too long, *Move extra words down* (`Ctrl+Enter`) carries the extra words into the next lines of
-the same paragraph, and everything else on the page stays where it is.
+the same paragraph, and everything else on the page stays where it is. Adding a table row moves down what follows it.
 [What a save changes](#what-a-save-changes) lists the few values in the file that can still differ.
 
 ### How do I change the title, author or keywords of a PDF?
 
 Open the PDF and go to the Metadata screen (`Ctrl+2`). It lists the title, author, subject, keywords and the other
-document properties, together with the XMP metadata. Type the new value and save.
+document properties, together with the XMP metadata. Type the new value and save. A field that the file does not have
+yet is added with *Add field*.
 
 ### How do I change the creation date or modified date of a PDF?
 
-On the Metadata screen, type a new date for *Created* or *Modified*, in ordinary words or numbers. If you type no time
-zone, the one that the date had is kept.
+On the Metadata screen, type a new date for *Created* or *Modified*, in ordinary words or numbers. SameSamePDF stores
+it the way the file writes its dates, in the file's time zone.
 
 ### Does saving change the modified date of a PDF?
 
-Yes, if the file has one: a save sets it to the current time. To keep the present date, turn the update off in the
-Save menu. If you type another date for *Modified*, that date is kept. The date that Windows shows for the file itself
-changes as well, as it does for every file that is saved.
+Not by itself. Metadata that you do not change stays as it is, the modified date included. To have a save set the
+modified date to the current time, turn that on in the Save menu. The date that Windows shows for the file itself
+changes, as it does for every file that is saved.
 
 ### How do I copy metadata from one PDF to another?
 
@@ -286,9 +323,17 @@ changes and writes nothing. Templates can use `{filename}`, `{today}` and `{page
 | `Tab` / `Shift+Tab` | Keep it and go to the next / previous piece of text |
 | `Ctrl+B` / `Ctrl+I` | Bold / italic |
 | `Ctrl+Enter` | Move extra words down |
+| `F7`, then `Tab` | Select a line, box or picture, then the next one |
+| `Ctrl+A` | Select everything on the page |
+| Arrow keys / `Shift`+arrow keys | Move what is selected a little / ten times as far |
+| `Ctrl+D` | Duplicate what is selected, or add a table row below the text you edit |
+| `Alt+O` | Do the last change in another way |
+| `Del` | Delete what is selected |
+| `Ctrl+V` | Replace the selected picture with a copied one |
 | `Ctrl+F` / `Ctrl+H` | Find / replace |
 | `Ctrl+Z` / `Ctrl+Y` | Undo / redo |
 | `Ctrl+1` / `Ctrl+2` / `Ctrl+3` | Edit / Metadata / Check |
+| `Ctrl+,` | Settings |
 | Hold `F8` | See the original page |
 
 </details>
@@ -305,6 +350,7 @@ the page out again.
 |---|---|
 | Page reader | Traces every letter on the page to the instruction, font and paragraph it comes from |
 | Line editor | Writes new text with the line's own font, widths, kerning and position |
+| Object editor | Moves, copies and removes the instructions of lines, boxes, pictures and table rows, together with their tags |
 | File writer | Puts changed objects back in their place, so the order and numbering stay the same |
 | Metadata engine | Edits document information and XMP without rewriting unknown fields |
 | Checker | Draws both versions and compares pixels, text, structure and metadata |

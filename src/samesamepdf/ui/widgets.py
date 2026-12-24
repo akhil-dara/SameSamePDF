@@ -6,7 +6,14 @@ import re
 from html import escape
 
 from PySide6.QtCore import QRectF, QSize, Qt
-from PySide6.QtGui import QAccessible, QAccessibleAnnouncementEvent, QPainter, QTextDocument
+from PySide6.QtGui import (
+    QAccessible,
+    QAccessibleAnnouncementEvent,
+    QKeySequence,
+    QPainter,
+    QShortcut,
+    QTextDocument,
+)
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
@@ -137,6 +144,17 @@ def tool(icon, name, tip=None, slot=None, checkable=False) -> QToolButton:
     return b
 
 
+def only_here(keys: str, w: QWidget, slot) -> QShortcut:
+    """A key that counts only while this widget has the focus.
+
+    PySide ignores the context if it is given together with the slot, and the key would then work
+    in the whole window.
+    """
+    s = QShortcut(QKeySequence(keys), w, slot)
+    s.setContext(Qt.ShortcutContext.WidgetShortcut)
+    return s
+
+
 def opens(b, menu: QMenu):
     """Give a button a menu, and the arrow that says so."""
     b.setMenu(menu)
@@ -179,6 +197,13 @@ class Message(QLabel):
         self.setMargin(self.inset if role in ("ok", "warn", "error") else 0)
         restyle(self)
         self.setVisible(bool(text))
+
+
+def keep_room(w: QWidget):
+    """Nothing moves when this comes or goes."""
+    policy = w.sizePolicy()
+    policy.setRetainSizeWhenHidden(True)
+    w.setSizePolicy(policy)
 
 
 def row(*items, spacing=8, margins=(0, 0, 0, 0)) -> QHBoxLayout:
@@ -273,8 +298,11 @@ def may_change(parent, doc) -> bool:
 def marked(before: str | None, after: str | None, which: str = "both") -> str:
     """The change as rich text: what went is struck through, what came is bold."""
     if (after if which == "after" else before if which == "before" else "") is None:
-        return "<i>Not set</i>"
+        return "<i>Not in the file</i>"
     before, after = before or "", after or ""
+    if not (after if which == "after" else before if which == "before" else "x").strip() \
+            and (before + after).strip():
+        return "<i>No text</i>"         # a line that came or went as a whole
     c, out, room = theme.c, [], MOST_SHOWN
     for kind, old, new in pieces(before, after):
         room -= len(old) + len(new)

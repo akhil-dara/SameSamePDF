@@ -5,6 +5,7 @@ import copy
 import io
 import json
 import re
+import struct
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta, timezone
 from functools import partial
@@ -16,6 +17,7 @@ from lxml import etree
 from .content import MOST_CONTENT
 from .diffing import opcodes
 from .rawpdf import (
+    Changes,
     DamagedPdf,
     RawFile,
     decode_string,
@@ -25,6 +27,7 @@ from .rawpdf import (
     patch_dict,
     replace_stream,
     take,
+    write_in_place,
 )
 
 RDF = "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
@@ -66,17 +69,21 @@ class MetadataError(Exception):
 # ----------------------------------------------------------------------- dates
 
 _PDF_DATE = re.compile(r"D?:?(\d{4})(\d\d)?(\d\d)?(\d\d)?(\d\d)?(\d\d)?"
-                       r"(?:(Z)|([+-])(\d\d)'?(\d\d)?'?)?")
+                       r" ?(?:(Z)(?:\d\d'?(?:\d\d)?)?|([+-])(\d\d)'?(\d\d)?)?'?")
 
 
 def parse_date(text: str) -> datetime | None:
     text = text.strip()
+    if len(text) > 40:
+        return None
+    if part := only_part(text):
+        return datetime(int(part[0]), int(part[1] or 1), 1) if int(part[0]) else None
     if "T" in text or re.match(r"\d{4}-", text):
         try:
             return datetime.fromisoformat(text.replace("Z", "+00:00"))
         except ValueError:
             return None
-    m = _PDF_DATE.match(text)
+    m = _PDF_DATE.fullmatch(text)
     if not m:
         return None
     y, mo, d, h, mi, s = (int(m[i]) if m[i] else dflt for i, dflt in
@@ -91,16 +98,59 @@ def parse_date(text: str) -> datetime | None:
         return None
 
 
-def pdf_date(d: datetime) -> str:
-    out = d.strftime("D:%Y%m%d%H%M%S")
-    if d.tzinfo:
-        z = d.strftime("%z")
-        out += f"{z[:3]}'{z[3:5]}'"
-    return out
+# The ways that files spell a time zone: Z, Z00'00', +05'30', +05'30, +0530, +05
+_DATES_IN_XMP = ("xmp:CreateDate", "xmp:ModifyDate", "xmp:MetadataDate")
+_SPELLED = re.compile(r"(?:D:)?\d{14}(Z|[+-])(?:(\d\d)('?)(\d\d)?('?))?")
+_DAY = re.compile(r"\s*(?:(?:D:)?\d{8}|\d{4}-\d\d-\d\d)\s*")
 
 
-def iso_date(d: datetime) -> str:
-    return d.isoformat(timespec="seconds")
+_PART = re.compile(r"\s*(?:D:)?(\d{4})(?:-?(0[1-9]|1[0-2]))?\s*")     # a year, or a year and a month
+_NOT_IN_XML = re.compile("[^\\t\\n\\r\\x20-\\ud7ff\\ue000-\\ufffd\\U00010000-\\U0010ffff]")
+
+
+def only_part(text: str) -> tuple | None:
+    """(year, month or nothing) of a date that says no day."""
+    m = _PART.fullmatch(text)
+    return m and (m[1], m[2] or "")
+
+
+def only_day(text: str) -> bool:
+    """Whether a stored date has no time of day."""
+    return bool(_DAY.fullmatch(text))
+
+
+def pdf_date(text: str, old: str = "") -> str:
+    """A date as document information stores it, spelled like an old one. Adds no time zone."""
+    if part := only_part(text):
+        return "D:" + "".join(part)
+    d = parse_date(text)
+    day = f"D:{d.year:04}{d:%m%d}"
+    if only_day(text):
+        return day
+    out = day + f"{d:%H%M%S}"
+    if d.tzinfo is None:
+        return out
+    zone, m = d.strftime("%z"), _SPELLED.fullmatch(old.strip())
+    sign, hours, minutes = zone[0], zone[1:3], zone[3:5]
+    if m and m[1] == "Z" and not d.utcoffset():
+        return out + m[0][m.start(1):]
+    if not m or m[1] == "Z":
+        return out + f"{sign}{hours}'{minutes}'"
+    if m[4] is None and minutes == "00":
+        return out + sign + hours + (m[3] or "")
+    return out + sign + hours + (m[3] if m[4] else "'") + minutes + (m[5] or "")
+
+
+def iso_date(text: str, old: str = "") -> str:
+    """A date as XMP stores it, spelled like an old one. Adds no time zone."""
+    if part := only_part(text):
+        return "-".join(filter(None, part))
+    d = parse_date(text)
+    if only_day(text):
+        return d.date().isoformat()
+    out = d.isoformat()
+    short = old.strip().endswith("Z") if old and not only_day(old) else text.strip().endswith("Z")
+    return out[:-6] + "Z" if short and out.endswith("+00:00") else out
 
 
 def same_value(key: str, info: str, xmp: str) -> bool:
@@ -110,7 +160,10 @@ def same_value(key: str, info: str, xmp: str) -> bool:
             if bool(a.tzinfo) != bool(b.tzinfo):
                 a, b = a.replace(tzinfo=None), b.replace(tzinfo=None)
             return a.replace(microsecond=0) == b.replace(microsecond=0)
-    return info.strip() == xmp.strip()
+    a, b = (_NOT_IN_XML.sub("", v).strip() for v in (info, xmp))
+    if key == "Author":         # one text here, a list there
+        a, b = ([p.strip() for p in v.split(";") if p.strip()] for v in (a, b))
+    return a == b
 
 
 # -------------------------------------------------------------- Info dictionary
@@ -236,6 +289,11 @@ def _patch(source: str, plain: str, new: str) -> str:
     return "".join(out + src[len(src) - j:])
 
 
+def _structured(el) -> bool:
+    """Whether an element holds more than text: parts of its own, also in their short form."""
+    return any(isinstance(c.tag, str) for c in el) or any(k != XML_LANG for k in el.attrib)
+
+
 class Xmp:
     """An XMP packet. Everything around the changed property is preserved."""
 
@@ -335,15 +393,16 @@ class Xmp:
         if box is not None:
             items = box.findall(f"{{{RDF}}}li")
             kind = etree.QName(box).localname
-            if any(len(i) or f"{{{RDF}}}parseType" in i.attrib for i in items):
+            if any(_structured(i) for i in items):
                 return Property(name, f"{len(items)} structured entries", "struct", el)
             if kind == "Alt":
                 best = next((i for i in items if i.get(XML_LANG) == "x-default"),
                             items[0] if items else None)
                 return Property(name, (best.text or "") if best is not None else "", kind, el)
             return Property(name, "; ".join(i.text or "" for i in items), kind, el)
-        if len(el) or f"{{{RDF}}}parseType" in el.attrib:
-            return Property(name, "Structured value", "struct", el)
+        if _structured(el):
+            alone = not len(el) and len(el.attrib) == 1 and el.get(f"{{{RDF}}}resource")
+            return Property(name, alone or "Structured value", "struct", el)
         return Property(name, el.text or "", "simple", el)
 
     def named(self, name: str, address: str) -> str:
@@ -353,18 +412,21 @@ class Xmp:
                      and etree.QName(tag).localname == local), name)
 
     def remove(self, name: str):
-        for n, d, tag, el in list(self._find()):
-            if n != name:
-                continue
-            if el is None:
-                del d.attrib[tag]
-                continue
-            prev = el.getprevious()
-            if prev is not None:
-                prev.tail = el.tail
-            elif el.getnext() is None:
-                d.text = el.tail
-            d.remove(el)
+        for n, *place in list(self._find()):
+            if n == name:
+                self._take_out(*place)
+
+    @staticmethod
+    def _take_out(d, tag, el):
+        if el is None:
+            del d.attrib[tag]
+            return
+        prev = el.getprevious()
+        if prev is not None:
+            prev.tail = el.tail
+        elif el.getnext() is None:
+            d.text = el.tail
+        d.remove(el)
 
     def _namespace(self, prefix: str) -> str:
         for d in [self.rdf, *self._descriptions()]:
@@ -393,39 +455,13 @@ class Xmp:
 
         address: the namespace, for a prefix that neither this program nor the packet knows.
         """
-        for n, d, tag, el in self._find():
-            if n != name:
-                continue
-            if el is None:
-                d.attrib[tag] = value
-                return
-            box = el[0] if len(el) else None
-            if box is None or not isinstance(box.tag, str):
-                el.text = value
-                return
-            kind = etree.QName(box).localname
-            items = box.findall(f"{{{RDF}}}li")
-            if kind == "Alt":
-                best = next((i for i in items if i.get(XML_LANG) == "x-default"),
-                            items[0] if items else None)
-                if best is None:
-                    best = etree.SubElement(box, f"{{{RDF}}}li")
-                    best.set(XML_LANG, "x-default")
-                best.text = value
-                return
-            if kind in ("Seq", "Bag"):
-                parts = [p.strip() for p in value.split(";") if p.strip()] or [value]
-                for i in items[len(parts):]:
-                    box.remove(i)
-                for k, p in enumerate(parts):
-                    li = items[k] if k < len(items) else etree.SubElement(box, f"{{{RDF}}}li")
-                    if k >= len(items) and items:
-                        li.tail = items[-1].tail
-                        items[-1].tail = items[0].tail if len(items) > 1 else box.text
-                    li.text = p
-                return
-            raise MetadataError(f"{name} has a structured value, which can be copied or removed "
-                                "but not typed over.")
+        value = _NOT_IN_XML.sub("", value)
+        places = [place for n, *place in self._find() if n == name]
+        if places:
+            self._change(name, value, *places[0])
+            for place in places[1:]:        # it may be there only once
+                self._take_out(*place)
+            return
         prefix, _, local = name.partition(":")
         if not local or not re.fullmatch(r"[A-Za-z_][\w.-]*", local):
             raise MetadataError(f"“{name}” is not a valid XMP name. Write it as prefix:Name.")
@@ -445,19 +481,55 @@ class Xmp:
             el.text = value
         self._append(el, ns)
 
+    @staticmethod
+    def _change(name: str, value: str, d, tag, el):
+        """Put another value into the place where a property is."""
+        if el is None:
+            d.attrib[tag] = value
+            return
+        box = next((c for c in el if isinstance(c.tag, str)), None)
+        kind = etree.QName(box).localname if box is not None else ""
+        items = box.findall(f"{{{RDF}}}li") if box is not None else []
+        if any(_structured(i) for i in items) or _structured(el) and (
+                kind not in ("Alt", "Seq", "Bag") or any(k != XML_LANG for k in el.attrib)):
+            raise MetadataError(f"{name} has a structured value, which can be copied or removed "
+                                "but not typed over.")
+        if box is None:
+            el.text = value
+        elif kind == "Alt":
+            best = next((i for i in items if i.get(XML_LANG) == "x-default"),
+                        items[0] if items else None)
+            if best is None:
+                best = etree.SubElement(box, f"{{{RDF}}}li")
+                best.set(XML_LANG, "x-default")
+            best.text = value
+        else:
+            parts = [p.strip() for p in value.split(";") if p.strip()] or [value]
+            for i in items[len(parts):]:
+                box.remove(i)
+            for k, p in enumerate(parts):
+                li = items[k] if k < len(items) else etree.SubElement(box, f"{{{RDF}}}li")
+                if k >= len(items) and items:
+                    li.tail = items[-1].tail
+                    items[-1].tail = items[0].tail if len(items) > 1 else box.text
+                li.text = p
+
     def copy_from(self, prop: Property):
         """Take over a property exactly as another file stores it."""
         if prop.element is None:
             self.set(prop.name, prop.text, prop.address)
             return
         new = copy.deepcopy(prop.element)
-        for n, d, _, el in list(self._find()):
-            if n == prop.name and el is not None:
-                new.tail = el.tail
-                d.replace(el, new)
-                return
-        self.remove(prop.name)
-        self._append(new, etree.QName(new).namespace)
+        places = [place for n, *place in self._find() if n == prop.name]
+        first = next((p for p in places if p[2] is not None), None)
+        for place in places:
+            if place is not first:
+                self._take_out(*place)
+        if first:
+            new.tail = first[2].tail
+            first[0].replace(first[2], new)
+        else:
+            self._append(new, etree.QName(new).namespace)
 
 
 # ------------------------------------------------------------------- both stores
@@ -468,6 +540,7 @@ class Metadata:
     xmp: Xmp | None = None
     xmp_raw: bytes | None = None
     problem: str = ""
+    about: dict = field(default_factory=dict)   # what the file stores about itself: label -> text
 
     def info_text(self) -> dict[str, str]:
         return {k: decode_info(v) for k, v in self.info.items()}
@@ -487,14 +560,18 @@ class Row:
     @property
     def conflict(self) -> bool:
         return (self.info is not None and self.xmp is not None and self.info_key is not None
-                and not same_value(self.info_key, self.info, self.xmp))
+                and self.editable_xmp and not same_value(self.info_key, self.info, self.xmp))
 
 
-LABELS = {"CreationDate": "Created", "ModDate": "Modified", "Creator": "Creator program",
-          "Producer": "PDF producer"}
-GROUPS = ("Description", "Dates and software", "Custom", "Identity and history",
+LABELS = {"CreationDate": "Created", "ModDate": "Modified"}
+FILE = "File"
+ABOUT = ("PDF version", "Text language", "Tagged")      # stored in the file outside its metadata
+VERSIONS = ("1.0", "1.1", "1.2", "1.3", "1.4", "1.5", "1.6", "1.7", "2.0")
+GROUPS = ("Description", "Dates and software", FILE, "Custom", "Identity and history",
           "Standards claims")
 GROUP_NOTES = {
+    FILE: "These say how the file is built. Copying them changes what this file says, not how it "
+          "is built.",
     "Identity and history": "These say which document this is and how it was made. Copy them only "
                             "if this file is a version of the same document.",
     "Standards claims": "These claim the file passes a standard such as PDF/A. Copying the claim "
@@ -533,6 +610,9 @@ def rows(meta: Metadata, standard: bool = True) -> list[Row]:
             out.append(Row(key, LABELS.get(key, key), key, name, info.get(key),
                            p.text if p else None, _group(key, name),
                            not p or p.kind != "struct"))
+    for label in ABOUT if meta.about else ():
+        if standard or label in meta.about:
+            out.append(Row(f"{FILE}: {label}", label, None, None, meta.about.get(label), None, FILE))
     for key, v in info.items():
         if key not in PAIRS:
             out.append(Row(key, key, key, None, v, None, "Custom"))
@@ -545,15 +625,32 @@ def rows(meta: Metadata, standard: bool = True) -> list[Row]:
     return out
 
 
+def file_version(pdf) -> str:
+    said = str(pdf.Root.get("/Version", ""))[1:]        # a later revision can raise it there
+    return max(pdf.pdf_version, said) if re.fullmatch(r"\d\.\d", said) else pdf.pdf_version
+
+
+def _about(pdf) -> dict[str, str]:
+    """What the file says about its own version, language and tags."""
+    out = {"PDF version": file_version(pdf)}
+    lang, mark = pdf.Root.get("/Lang"), pdf.Root.get("/MarkInfo")
+    if isinstance(lang, pikepdf.String):
+        out["Text language"] = str(lang).encode("utf-8", "replace").decode("utf-8")
+    marked = mark.get("/Marked") if isinstance(mark, pikepdf.Dictionary) else None
+    if isinstance(marked, bool):
+        out["Tagged"] = "Yes" if marked else "No"
+    return out
+
+
 def read_pdf(data: bytes) -> Metadata:
     """Metadata of any PDF, including ones this program can only read."""
     try:
         pdf = pikepdf.open(io.BytesIO(data))
     except pikepdf.PasswordError as exc:
         raise MetadataError("That PDF needs a password to open.") from exc
-    except pikepdf.PdfError as exc:
+    except (pikepdf.PdfError, UnicodeDecodeError) as exc:       # a message that quotes the file
         raise MetadataError("That file is not a readable PDF.") from exc
-    meta = Metadata()
+    meta = Metadata(about=_about(pdf))
     info = pdf.trailer.get("/Info")
     if isinstance(info, pikepdf.Dictionary) and _informs(k.encode() for k in info.keys()):
         try:
@@ -564,7 +661,9 @@ def read_pdf(data: bytes) -> Metadata:
             obj = raw.object(v.value)
             meta.info = _info_tokens(obj.body, lambda n: raw.object(n).body)
         except (DamagedPdf, AttributeError, KeyError, ValueError, TypeError, RecursionError):
-            meta.info = {k[1:]: encode_info(k[1:], str(v)) for k, v in info.items()}
+            meta.info = {k[1:]: v.unparse(resolved=True) if isinstance(v, pikepdf.Object)
+                         and not isinstance(v, pikepdf.String) else encode_info(k[1:], str(v))
+                         for k, v in info.items() if v is not None}
     stream = pdf.Root.get("/Metadata")
     if isinstance(stream, pikepdf.Stream):
         meta.xmp_raw = _packet(stream)
@@ -590,7 +689,8 @@ def _info_tokens(body: bytes, fetch) -> dict[str, bytes]:
             held = fetch(v.value)
             v = parse_value(held, 0)
             token = held[v.start:v.end]
-        out[_name(k.value)] = token
+        if token != b"null":        # that is how a file says that it has no such field
+            out[_name(k.value)] = token
     return out
 
 
@@ -611,11 +711,12 @@ def _portable(key: str, token: bytes | None) -> bytes | None:
 def read(doc) -> Metadata:
     if doc.raw is None or doc.locked:       # the raw text of an encrypted file is scrambled
         return read_pdf(doc.data)
-    meta = Metadata()
+    meta = Metadata(about=_about(doc.pdf))
     try:
         num = _info_number(doc)
-        if num is not None:
-            meta.info = _info_tokens(doc.body(num), doc.body)
+        body = _info_in_trailer(doc) if num is None else doc.body(num)
+        if body:
+            meta.info = _info_tokens(body, doc.body)
     except DamagedPdf:          # it can still be shown, as far as QPDF can make it out
         meta.info = read_pdf(doc.data).info
     stream = doc.pdf.Root.get("/Metadata")
@@ -639,6 +740,13 @@ def _info_number(doc) -> int | None:
     return node.value if found.kind == "dict" and _informs(k.value for k, _ in found.value) else None
 
 
+def _info_in_trailer(doc) -> bytes | None:
+    """Document information that has no object of its own, as a few programs write it."""
+    token = doc.trailer_value(b"/Info")
+    node = parse_value(token, 0) if token else None
+    return token if node and node.kind == "dict" and _informs(k.value for k, _ in node.value) else None
+
+
 def _informs(keys) -> bool:
     """Whether a dictionary can be document information. Some files name another part of theirs."""
     return not {b"/Kids", b"/Pages", b"/Contents"}.intersection(keys)
@@ -659,17 +767,16 @@ def build(doc, info: dict | None = None, xmp: dict | None = None,
         num = _info_number(doc)
         patch = {_raw_name(k): (None if v is None else v if isinstance(v, bytes)
                                 else encode_info(k, v)) for k, v in info.items()}
-        if num is None:
-            if any(v is not None for v in patch.values()):
-                objects[new] = patch_dict(b"<<>>", patch)
-                trailer[b"/Info"] = b"%d 0 R" % new
-                new += 1
-        else:
-            body = doc.body(num)
-            # Keys can be spelled with escapes; reuse the file's own spelling.
-            spelled = {_name(k.value): k.value for k, _ in parse_value(body, 0).value}
-            patch = {spelled.get(_name(k), k): v for k, v in patch.items()}
+        body = (_info_in_trailer(doc) or b"<<>>") if num is None else doc.body(num)
+        # Keys can be spelled with escapes; reuse the file's own spelling.
+        spelled = {_name(k.value): k.value for k, _ in parse_value(body, 0).value}
+        patch = {spelled.get(_name(k), k): v for k, v in patch.items()}
+        if num is not None:
             objects[num] = patch_dict(body, patch)
+        elif spelled or any(v is not None for v in patch.values()):
+            objects[new] = patch_dict(body, patch)
+            trailer[b"/Info"] = b"%d 0 R" % new
+            new += 1
     if xmp:
         meta = read(doc)
         if meta.problem:
@@ -732,23 +839,76 @@ def differences(before: Metadata, after: Metadata) -> list[tuple]:
     return out
 
 
-def change(doc, info=None, xmp=None, label="Edit metadata", namespaces=None):
+def _change_about(doc, about: dict, objects: dict) -> str | None:
+    """Add to objects what these values change. Returns the version for the first line, if any."""
+    root, patch, first = doc.pdf.Root.objgen[0], {}, None
+    body = objects.get(root) or doc.body(root)
+    old = {k.value: v for k, v in parse_value(body, 0).value}
+    if "Text language" in about:
+        text = about["Text language"]
+        patch[b"/Lang"] = None if text is None else encode_info("Lang", text)
+    if "Tagged" in about:
+        patch |= _change_mark(doc, about["Tagged"], body, old.get(b"/MarkInfo"), objects)
+    if version := about.get("PDF version"):
+        line = doc.raw.version
+        if not line:
+            raise MetadataError("The first line of this file does not say its PDF version in the "
+                                "usual way, so it cannot be changed.")
+        if version < line and doc.signatures():
+            raise MetadataError(f"This PDF is signed, so its first line, which says {line}, has to "
+                                "stay. The version can only be raised.")
+        said = doc.pdf.Root.get("/Version")
+        if said is not None and re.fullmatch(r"/\d\.\d", str(said)):
+            patch[b"/Version"] = b"/" + version.encode()
+            first = version if version < line else ""
+        else:
+            first = version if version != line else ""
+    if patch:
+        objects[root] = patch_dict(body, patch)
+    return first
+
+
+def _change_mark(doc, value: str | None, body: bytes, mark, objects: dict) -> dict:
+    """What changes in the catalog. Other marks beside this one stay."""
+    want = {b"/Marked": {"Yes": b"true", "No": b"false"}.get(value)}
+    if value is None and list(doc.pdf.Root.MarkInfo.keys()) == ["/Marked"]:
+        return {b"/MarkInfo": None}
+    if mark is not None and mark.kind == "ref" and (
+            mark.value in doc.raw.entries or mark.value in doc.state.changes.objects):
+        there = objects.get(mark.value) or doc.body(mark.value)
+        if parse_value(there, 0).kind == "dict":
+            objects[mark.value] = patch_dict(there, want)
+            return {}
+    elif mark is not None and mark.kind == "dict":
+        return {b"/MarkInfo": patch_dict(body[mark.start:mark.end], want)}
+    return {b"/MarkInfo": patch_dict(b"<<>>", want)}
+
+
+def change(doc, info=None, xmp=None, label="Edit metadata", namespaces=None, about=None):
+    """about: values for the file itself, by their labels in ABOUT; None removes one."""
     info, xmp = info or {}, xmp or {}
     objects, trailer = build(doc, info, xmp, namespaces)
+    now = _about(doc.pdf) if about else {}
+    about = {k: v for k, v in (about or {}).items() if v != now.get(k)}
+    first = _change_about(doc, about, objects) if about else None
+    if first == doc.state.changes.version:
+        first = None
     objects = {n: b for n, b in objects.items()
                if n >= doc.next_number() or b.strip() != doc.body(n).strip()}
-    if objects or trailer:
+    if objects or trailer or first is not None:
         from .document import Step  # it imports this module
         old, state = read(doc), doc.state
         doc.commit(label, objects, trailer,
-                   dates_set="ModDate" in info or "xmp:ModifyDate" in xmp)
+                   dates_set="ModDate" in info or not {"xmp:ModifyDate", "xmp:MetadataDate"}.isdisjoint(
+                       xmp), version=first)
         diff = differences(old, read(doc))
         one = [v or "" for v in diff[0][1:3]] if len({d[0] for d in diff}) == 1 else (
             "", f"{len({d[0] for d in diff})} fields")
         doc.one_step(state, Step(
             "metadata", label, partial(change, info=info, xmp=xmp, label=label,
-                                       namespaces=namespaces), before=one[0], after=one[1]))
-    return bool(objects or trailer)
+                                       namespaces=namespaces, about=about),
+            before=one[0], after=one[1]))
+    return bool(objects or trailer or first is not None)
 
 
 KEYWORD_LIST = "dc:subject"     # many programs store the keywords a third time, as a list
@@ -783,6 +943,8 @@ def keywords_disagree(doc) -> bool:
 
 def remove_field(doc, row: Row):
     """Remove a row from both places."""
+    if row.group == FILE:
+        return change(doc, label=f"Remove {row.label}", about={row.label: None})
     xmp = {row.xmp_name: None} if row.xmp is not None else {}
     if row.key == "Keywords":
         xmp |= _follow(read(doc), (row.info, row.xmp), None)
@@ -810,6 +972,12 @@ def named(doc, name: str) -> Row | None:
         n.casefold() for n in (r.info_key, r.xmp_name, r.label) if n)), None)
 
 
+def missing(doc) -> list[str]:
+    """Names of the usual fields that the file does not have."""
+    return [r.label for r in rows(read(doc))
+            if r.info is None and r.xmp is None and r.label != "Trapped"]
+
+
 def add_field(doc, name: str, value: str):
     """Add a field that the file does not have yet."""
     name = name.strip()
@@ -820,31 +988,78 @@ def add_field(doc, name: str, value: str):
         raise MetadataError(f"This file already has the field {r.label}. Change its value in the "
                             "list.")
     if r:
-        return set_field(doc, r, value, "xmp" if ":" in name else "both", f"Add {r.label}")
+        return set_field(doc, r, value, "xmp" if ":" in name else "info", f"Add {r.label}")
     return change(doc, *(({}, {name: value}) if ":" in name else ({name: value}, {})),
                   f"Add {name}")
 
 
+def _dates(meta: Metadata, row: Row) -> list[str]:
+    """For each place, the date that a new one is spelled like: the old one, or else another."""
+    info, props = meta.info_text(), meta.xmp.properties() if meta.xmp else {}
+    here = [row.info, info.get("CreationDate"), info.get("ModDate")]
+    there = [row.xmp, *(props[n].text for n in ("xmp:CreateDate", "xmp:ModifyDate") if n in props)]
+    return [next((v for v in every if v and parse_date(v)), "") for every in (here, there)]
+
+
+def date_before(meta: Metadata, row: Row, old: str | None = None) -> str:
+    """The date whose time zone a typed one takes over: the one it replaces, or another of the file."""
+    return next((v for v in (old, row.info, row.xmp, *_dates(meta, row)) if v and parse_date(v)), "")
+
+
+def sensible(label: str, text: str) -> str:
+    """A typed value for the file itself, as it is stored."""
+    text = text.strip()
+    if label == "PDF version" and text not in VERSIONS:
+        raise MetadataError(f"There is no PDF version “{text}”. The versions are 1.0 to 1.7, and "
+                            "2.0." if text else "Every PDF has a version, from 1.0 to 1.7 or 2.0.")
+    if label == "Text language" and text and not re.fullmatch(
+            r"([A-Za-z]{2,3}|[iIxX](?=-))(-[A-Za-z0-9]{1,8})*", text):
+        raise MetadataError("Write the language as a code, such as en, en-IN, hi or de-DE.")
+    if label == "Tagged":
+        text = text.capitalize()
+        if text not in ("Yes", "No"):
+            raise MetadataError("A PDF is tagged or it is not, so write Yes or No.")
+    return text
+
+
 def set_field(doc, row: Row, text: str | None, store: str = "both", label: str = "",
               typed: str = ""):
-    """Edit one row. "both" writes to every store the file already uses, and to the one typed in."""
+    """Edit one row. "both" writes wherever the file has the field already, and where it was typed."""
+    if row.group == FILE:
+        return change(doc, label=label or f"Edit {row.label}",
+                      about={row.label: sensible(row.label, text or "")})
     meta, info, xmp = read(doc), {}, {}
-    if row.info_key and ("info" in (store, typed) or store == "both" and (
-            row.info is not None or meta.info or not meta.xmp)):
+    if store == "both" and not typed and row.info is None and row.xmp is None:
+        store = "info" if row.info_key else "xmp"       # a new field goes to one place
+    if row.info_key and ("info" in (store, typed) or store == "both" and row.info is not None):
         info[row.info_key] = text
-    if row.xmp_name and ("xmp" in (store, typed) or store == "both" and (
-            meta.xmp or not row.info_key)):
+    if row.xmp_name and ("xmp" in (store, typed) or store == "both" and row.xmp is not None):
         xmp[row.xmp_name] = text
-    if text is not None and row.info_key in DATES:
-        d = parse_date(text)
-        if d is None:
+    if text is not None and (row.info_key in DATES or row.xmp_name == "xmp:MetadataDate"):
+        if parse_date(text) is None:
             raise MetadataError("Write the date like 2024-05-31T14:30:00+05:30 or "
                                 "D:20240531143000+05'30'.")
-        info = {k: text if text.startswith("D:") else pdf_date(d) for k in info}
-        xmp = {k: text if "T" in text else iso_date(d) for k in xmp}
+        there, here = (row.info, row.xmp) if typed == "xmp" else (row.xmp, row.info)
+        other = _own_zone(text, there or "", here or "") if typed else text
+        of = {"info": text if typed != "xmp" else other, "xmp": text if typed != "info" else other}
+        info = {k: of["info"] if of["info"].startswith("D:") else
+                pdf_date(of["info"], _dates(meta, row)[0]) for k in info}
+        xmp = {k: iso_date(of["xmp"], _dates(meta, row)[1]) for k in xmp}
     if row.key == "Keywords" and store == "both":
         xmp |= _follow(meta, (row.info, row.xmp), text)
     return change(doc, info, xmp, label or f"Edit {row.label}")
+
+
+def _own_zone(text: str, there: str, typed_over: str) -> str:
+    """A typed date for the other place that has it: that keeps its time zone, or has none still."""
+    new, old, was = (parse_date(v) if v else None for v in (text, there, typed_over))
+    if not new or not old or only_part(text) or only_day(text) or only_day(there) or only_part(there):
+        return text
+    if new.tzinfo is None and old.tzinfo:
+        return new.replace(tzinfo=old.tzinfo).isoformat()
+    if new.tzinfo and old.tzinfo is None and was and was.utcoffset() == new.utcoffset():
+        return new.replace(tzinfo=None).isoformat()
+    return text
 
 
 def sync(doc, prefer: str = "xmp", key: str | None = None):
@@ -857,10 +1072,9 @@ def sync(doc, prefer: str = "xmp", key: str | None = None):
             xmp |= _follow(meta, (r.info, r.xmp), r.xmp if prefer == "xmp" else r.info)
         date = r.info_key in DATES
         if prefer == "xmp":
-            info[r.info_key] = pdf_date(parse_date(r.xmp)) if date and parse_date(r.xmp) else r.xmp
+            info[r.info_key] = pdf_date(r.xmp, r.info) if date and parse_date(r.xmp) else r.xmp
         else:
-            xmp[r.xmp_name] = iso_date(parse_date(r.info)) if date and parse_date(r.info) \
-                else r.info
+            xmp[r.xmp_name] = iso_date(r.info, r.xmp) if date and parse_date(r.info) else r.info
     return change(doc, info, xmp, "Match metadata")
 
 
@@ -888,6 +1102,8 @@ def import_plan(target: Metadata, source: Metadata) -> list[ImportRow]:
     out = []
     for key in [*there, *(k for k in here if k not in there)]:
         r = there.get(key)
+        if r and r.group == FILE and r.label == "PDF version" and r.info not in VERSIONS:
+            continue            # no such version exists, so no other file should say it has it
         mine = here.get(key)
         if r is None:
             r = Row(mine.key, mine.label, mine.info_key, mine.xmp_name, None, None, mine.group)
@@ -900,29 +1116,33 @@ def import_plan(target: Metadata, source: Metadata) -> list[ImportRow]:
 
 def import_fields(doc, source: Metadata, keys) -> bool:
     """Copy the chosen rows exactly, including how each value is stored."""
-    keys, info, xmp = set(keys), {}, {}
+    keys, info, xmp, about = set(keys), {}, {}, {}
     props = source.xmp.properties() if source.xmp else {}
     for item in import_plan(read(doc), source):
         r = item.row
         if r.key not in keys:
             continue
+        if r.group == FILE:
+            about[r.label] = r.info
         if r.info_key and (r.info is not None or item.old_info is not None):
             info[r.info_key] = _portable(r.info_key, source.info.get(r.info_key))
         if r.xmp_name and (r.xmp is not None or item.old_xmp is not None):
             xmp[r.xmp_name] = props.get(r.xmp_name)
-    return change(doc, info, xmp, "Import metadata")
+    return change(doc, info, xmp, "Import metadata", about=about)
 
 
 # --------------------------------------------------------------------- templates
 
 def export_template(meta: Metadata) -> dict:
-    """The fields that can be used in another document: not what identifies this one."""
-    out: dict = {"info": meta.info_text(), "xmp": {}}
+    """The fields that can be used in another document: not what identifies this one, its dates,
+    or what it says about its own pages. An empty field has nothing to give."""
+    out: dict = {"info": {k: v for k, v in meta.info_text().items() if v and k not in DATES}, "xmp": {}}
     for name, p in meta.xmp.properties().items() if meta.xmp else ():
         prefix = name.partition(":")[0]
         if p.kind == "struct" or name.startswith(p.address):    # it has no prefix to call it by
             continue
-        if _group(None, name) == "Identity and history":
+        if not p.text or name in _DATES_IN_XMP or _group(None, name) in (
+                "Identity and history", "Standards claims", FILE):
             continue
         out["xmp"][name] = p.text
         if NAMESPACES.get(prefix) != p.address:     # another file cannot know what it stands for
@@ -958,8 +1178,16 @@ def fill_template(t: dict, doc) -> tuple[dict, dict]:
 
 def apply_template(doc, t: dict) -> bool:
     info, xmp = fill_template(t, doc)
-    known = t.get("namespaces", {})
-    packet = read(doc).xmp or Xmp()
+    known, meta = t.get("namespaces", {}), read(doc)
+    packet, have = meta.xmp or Xmp(), meta.info_text()
+    held = {n: p.text for n, p in packet.properties().items()}
+
+    def named(name):
+        address = known.get(name.partition(":")[0], "")
+        return packet.named(name, address) if address else name
+    # What says the same already is not written again.
+    info = {k: v for k, v in info.items() if have.get(k) != v}
+    xmp = {k: v for k, v in xmp.items() if held.get(named(k)) != v}
     for name, value in xmp.items():
         try:
             if value is not None and not known.get(name.partition(":")[0]):
@@ -973,15 +1201,30 @@ def apply_template(doc, t: dict) -> bool:
 
 # ------------------------------------------------------------------- saving dates
 
+def modified(meta: Metadata) -> str:
+    """The modified date as it is stored, or nothing."""
+    r = next(r for r in rows(meta) if r.key == "ModDate")
+    return r.info or r.xmp or ""
+
+
 def touch_dates(doc, now: datetime) -> dict:
-    """Set the modified dates the file already has. Never adds a field."""
+    """Set the modified dates the file already has, in the file's time zone. Never adds a field."""
     meta = read(doc)
-    info = {"ModDate": pdf_date(now)} if "ModDate" in meta.info else {}
-    xmp = {}
-    if meta.xmp:
-        have = meta.xmp.properties()
-        xmp = {n: iso_date(now) for n in ("xmp:ModifyDate", "xmp:MetadataDate") if n in have}
-    return build(doc, info, xmp)[0]
+    info, props = meta.info_text(), meta.xmp.properties() if meta.xmp else {}
+    old = {"ModDate": info.get("ModDate")} | {
+        n: props[n].text for n in ("xmp:ModifyDate", "xmp:MetadataDate") if n in props}
+    old = {k: v for k, v in old.items() if v}
+    others = (info.get("CreationDate"), *(props[n].text for n in ("xmp:CreateDate",) if n in props))
+    zones = [d.tzinfo for v in (*old.values(), *others) if v and (d := parse_date(v)) and d.tzinfo]
+
+    def new(was: str) -> str:
+        d = parse_date(was)
+        here = now.astimezone(d.tzinfo if d and d.tzinfo else zones[0] if zones else UTC)
+        if d and only_day(was):
+            return here.date().isoformat()
+        return (here.replace(tzinfo=None) if d and not d.tzinfo else here).isoformat()
+    return build(doc, {k: pdf_date(new(v), v) for k, v in old.items() if ":" not in k},
+                 {k: iso_date(new(v), v) for k, v in old.items() if ":" in k})[0]
 
 
 # ------------------------------------------------------------------------- scrub
@@ -994,16 +1237,85 @@ class ScrubReport:
 
 
 _MARKER = re.compile(rb"\xff++([^\x00\xd0-\xd7])", re.S)
+# What the tags of a colour profile say about colours, and what usual profiles hold besides.
+_COLOURS = frozenset(
+    b"wtpt bkpt rXYZ gXYZ bXYZ rTRC gTRC bTRC kTRC chad chrm gamt cicp A2B0 A2B1 A2B2 A2B3 B2A0 B2A1 "
+    b"B2A2 B2A3 D2B0 D2B1 D2B2 D2B3 B2D0 B2D1 B2D2 B2D3".split())
+_USUAL = _COLOURS | frozenset(b"desc cprt dmnd dmdd vued view lumi meas tech".split())
+
+
+def plain_profile(icc: bytes) -> bytes | None:
+    """A colour profile without what it says about somebody's own screen, such as its serial number.
+
+    None if it cannot be read. A usual profile stays as it is.
+    """
+    count, size = int.from_bytes(icc[128:132], "big"), int.from_bytes(icc[:4], "big")
+    if not 0 < count <= 200 or not 132 + 12 * count <= size <= len(icc):
+        return None
+    tags = {}
+    for sig, at, n in struct.iter_unpack(">4sII", icc[132:132 + 12 * count]):
+        if at < 128 or at + n > size:
+            return None
+        tags[sig] = icc[at:at + n]
+    if tags.keys() <= _USUAL:
+        return icc[:size]
+    if icc[8] < 4:
+        name = b"desc" + bytes(4) + struct.pack(">I", 7) + b"Screen\0" + bytes(78)
+        rights = b"text" + bytes(5)
+    else:
+        name = b"mluc" + struct.pack(">IIIHHII", 0, 1, 12, 0x656E, 0x5553, 12, 28) \
+            + "Screen".encode("utf-16-be")
+        rights = b"mluc" + struct.pack(">III", 0, 0, 12)
+    kept = {b"desc": name, b"cprt": rights, **{k: v for k, v in tags.items() if k in _COLOURS}}
+    table, body, places = b"", b"", {}
+    for sig, data in kept.items():
+        if data not in places:          # the three colours often share one curve
+            places[data] = 132 + 12 * len(kept) + len(body)
+            body += data + bytes(-len(data) % 4)
+        table += struct.pack(">4sII", sig, places[data], len(data))
+    head = bytearray(icc[:128])
+    head[48:56], head[80:100] = bytes(8), bytes(20)     # who made it, which one it is, a checksum
+    head[:4] = struct.pack(">I", 132 + len(table) + len(body))
+    return bytes(head) + struct.pack(">I", len(kept)) + table + body
+
+
+def _needed(marker: int, body: bytes) -> bytes | None:
+    """What a part of a JPEG file says about its pixels and colours."""
+    if marker == 0xE0:
+        return body[:12] + b"\0\0" if body[:5] == b"JFIF\0" and len(body) >= 14 else None
+    if marker == 0xE2:
+        return body if body[:12] == b"ICC_PROFILE\0" and len(body) > 14 else None
+    if marker == 0xEE:
+        return body[:12] if body[:5] == b"Adobe" and len(body) >= 12 else None
+    return body if 0xC0 <= marker <= 0xDF and marker != 0xC8 else None
+
+
+def _marked(marker: int, body: bytes) -> bytes:
+    return b"\xff" + bytes([marker]) + (len(body) + 2).to_bytes(2, "big") + body
+
+
+def _with_profile(out: bytearray, at: int, parts: list) -> bytes:
+    """Put the colour profile of a JPEG file, which can be in several parts, back in its place."""
+    if not parts:
+        return bytes(out)
+    whole = b"".join(p[14:] for p in sorted(parts, key=lambda p: p[12]))
+    new = plain_profile(whole) or b""
+    if new != whole:
+        room = 65519
+        pieces = [new[i:i + room] for i in range(0, len(new), room)]
+        parts = [b"ICC_PROFILE\0" + bytes([k + 1, len(pieces)]) + p for k, p in enumerate(pieces)] \
+            if len(pieces) < 256 else []
+    return bytes(out[:at]) + b"".join(_marked(0xE2, p) for p in parts) + bytes(out[at:])
 
 
 def strip_jpeg(data: bytes) -> tuple[bytes, bool]:
-    """Remove camera data and comments; keep colour information and pixels.
+    """Remove camera data, comments and small pictures; keep colour information and pixels.
 
     Returns the picture and whether all of it could be read, so that nothing was missed.
     """
     if data[:2] != b"\xff\xd8":
         return data, False
-    out, i = bytearray(data[:2]), 2
+    out, i, profile, at = bytearray(data[:2]), 2, [], 2
     while i + 4 <= len(data) and data[i] == 0xFF:
         marker = data[i + 1]
         if marker == 0xFF:              # a marker can have any number of these before it
@@ -1013,11 +1325,17 @@ def strip_jpeg(data: bytes) -> tuple[bytes, bool]:
         if marker == 0xDA:              # pixels, up to the next marker that is not part of them
             m = _MARKER.search(data, i + n)
             if m is None or m[1] == b"\xd9":     # a second picture can follow the end of this one
-                return bytes(out + data[i:m.end() if m else len(data)]), True
-            n = m.start() - i
-        if not (marker == 0xFE or 0xE1 <= marker <= 0xEF and marker not in (0xE2, 0xEE)
-                or marker == 0xE2 and data[i + 4:i + 8] == b"MPF\0"):
-            out += data[i:i + n]
+                out += data[i:m.end() if m else len(data)]
+                return _with_profile(out, at, profile), True
+            out += data[i:m.start()]
+            i = m.start()
+            continue
+        body = _needed(marker, data[i + 4:i + n])
+        if marker == 0xE2 and body:
+            at = at if profile else len(out)
+            profile.append(body)
+        elif body is not None:
+            out += _marked(marker, body)
         i += n
     return data, False
 
@@ -1154,7 +1472,7 @@ def scrub(data: bytes) -> tuple[bytes, ScrubReport]:
                         "who wrote them")
     buf = io.BytesIO()
     pdf.save(buf, fix_metadata_version=False)
-    out = buf.getvalue()
+    out = write_in_place(RawFile(buf.getvalue()), Changes(trailer={b"/ID": None}))  # QPDF makes one
 
     if before.xmp:
         old |= {p.text for name, p in before.xmp.properties().items()

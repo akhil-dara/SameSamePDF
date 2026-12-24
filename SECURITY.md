@@ -12,7 +12,8 @@ Please do not attach confidential documents.
 
 | Version | Supported |
 |---|---|
-| 1.0.x | yes |
+| 1.1.x | yes |
+| 1.0.x | no, please update |
 
 ## What the design protects
 
@@ -25,7 +26,7 @@ Please do not attach confidential documents.
 | **Metadata import** | Values that bring other content along | An import copies the values of the chosen fields and nothing else. *Remove all metadata* checks the saved copy and lists anything that it could not remove |
 | **Saving** | A lost or half-written file | The new file is written next to the old one, flushed to disk and then put in its place in one step |
 | **Unsaved changes → disk** | Content of a document left behind, or a prepared note that runs code | Unsaved changes are kept in the settings folder only until they are saved, discarded or undone. The notes are JSON. A note can only repeat the app's own edits, and it is used only with the exact file it was made for |
-| **Build and release** | A substituted dependency or action | Releases are built from exact versions with checksums (`pip --require-hashes`). Actions are pinned to commits and the default token is read-only. Only a separate job, which runs nothing from the repository, can create a release, and it stays a draft until it is published by hand |
+| **Build and release** | A substituted dependency or action | Releases are built from exact versions with checksums (`pip --require-hashes`). Actions are pinned to commits and the default token is read-only. Only a separate job, which runs nothing from the repository, can publish a release, and only after all tests have passed and the installer has been tried |
 
 ## Security review
 
@@ -34,11 +35,26 @@ none critical or high, 39 medium and 27 low, mostly crafted files that could tak
 review, of the code that had changed since, found 12 more. Three of them were high: a crash while a font was being
 prepared, and two bugs that could leave a wrong letter or a repeated word in an edited file. A third review, of those
 fixes, found two ways in which a crafted file could hide a change from the Check screen, and four cases in which the
-app did not say that something was left out. All of them are fixed, with regression tests in
-`tests/test_hardening.py`, `tests/test_shared.py` and `tests/test_partly_shared.py`.
+app did not say that something was left out. A fourth review covered the code that moves, copies, deletes and replaces
+lines, boxes, table rows and pictures. Two reviewers worked on it with crafted files, and 24 issues came up. Two of
+them were high: on a crafted page, moving or deleting one thing could also change something else without a word. Others
+could take too much time or memory, or leave a deleted picture or text in the file. A fifth review, of the settings, the
+choices after a change and the colours of table rows, found six issues, none of them high: crafted colours, and a very
+large number of selected things, could hold up the window. All of them are fixed, with regression tests in
+`tests/test_hardening.py`, `tests/test_shared.py`, `tests/test_partly_shared.py`, `tests/test_safe_pages.py` and
+`tests/test_safe_pictures.py`.
 
-These reviews did not include a separate pass for problems that span several parts, or a check of the dependencies
-against vulnerability databases.
+Two more reviews looked at which text the app takes as a table row. A second reviewer checked each finding. They found
+31 cases in which a row held text that a reader would not count to it, such as a line of a paragraph beside the table, a
+sentence below it or the row above it. Deleting such a row deleted that text as well, and the Check screen could not
+tell. Where no lines are drawn around a row, the app now takes only the text that is surely one row, and offers a
+larger row as a choice. The cases are covered by `tests/test_sure_rows.py` and `tests/test_rows_in_text.py`. Two kinds
+are left and are named under Limitations in the README: lines of text in several columns at the same heights, and the
+larger row that the app offers as a guess.
+
+The exact versions of the libraries in release 1.1.0 were looked up in the vulnerability list of PyPI. One entry was
+found, `GHSA-rr9w-vmjp-9cg9`, in a part of Pillow that the app does not use. These reviews did not include a separate
+pass for problems that span several parts.
 
 ## Limits
 

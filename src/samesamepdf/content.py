@@ -17,6 +17,7 @@ from .rawpdf import WS, DamagedPdf, TooLarge, decode_string, next_token, number,
 MOST_LEFT = 1 << 16         # bytes that a part of a page may leave for the next one to finish
 MOST_CONTENT = 256 << 20    # bytes of operators that one stream may unpack to
 MOST_WORK = 10_000_000      # steps to read one page; the fullest real ones take a tenth
+MOST_COLOUR = 1_000         # bytes that set a colour. Each thing drawn with it keeps it.
 
 IDENTITY = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
 
@@ -32,12 +33,55 @@ def apply(m, x, y):
     return m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]
 
 
+REPEATED = "This is part of a block that the page draws more than once. A change would show in every copy."
+MASKED = "A mask lies on it, and that would stay where it is."
+THROUGH = "A colour or picture shows through its letters, and that would stay behind."
+BEHIND = "It shows through letters, and those would stay behind."
+PATTERN = "It is filled with a gradient or a pattern, and that would stay where it is."
+OUTLINED = (b"1", b"2", b"5", b"6")     # how text is drawn that has a line around its letters
+
+
+def _plain(v: float, scale: float = 1.0, raw: bytes = b"") -> bytes:
+    """A number, as exact as a thousandth of a point asks for and as the file writes it."""
+    need = max(0, min(8, math.ceil(math.log10(max(scale, 1e-9) / 0.0011))))
+    text = b"%.*f" % (max(need, min(8, len(raw.partition(b".")[2]))), v)
+    if b"." in text and not raw.partition(b".")[2]:
+        text = text.rstrip(b"0").rstrip(b".")
+    return b"0" if text in (b"-0", b"") else text
+
+
+def _scale(m) -> float:
+    return max(math.hypot(m[0], m[1]), math.hypot(m[2], m[3]))
+
+
+def _matrix(m, fine: float = 1.0) -> bytes:
+    size = max(1.0, *map(abs, m[:4]))
+    return b" ".join([*(_plain(v, 1000.0 * size) for v in m[:4]), *(_plain(v, fine) for v in m[4:])])
+
+
+def line_start(line, frame, down: bytes = b"") -> bytes:
+    """What lets a line of text start where it did, to the last digit, whatever came before it.
+
+    A step that is a hair too short can draw its letters one pixel further left.
+    down: the vertical step of a TD, which also sets the distance of the lines after it.
+    """
+    size = max(_scale(frame), 1.0)
+    start = _matrix(line, 1000 * size) + b" Tm"
+    return b"%s TL %s" % (_plain(-number(down), size), start) if down else start
+
+
 class EditError(Exception):
     """The edit cannot be made faithfully. The message says why."""
 
     def __init__(self, text: str, chars=()):
         super().__init__(text)
         self.chars = tuple(chars)       # the characters at fault, if it is about some
+
+
+def clean_name(raw: bytes) -> str:
+    """A name from the page's instructions as the file's dictionaries have it."""
+    return "/" + re.sub(r"#([0-9A-Fa-f]{2})", lambda m: chr(int(m[1], 16)),
+                        raw[1:].decode("latin-1"))
 
 
 def meet(a: tuple, b: tuple) -> tuple:
@@ -65,6 +109,8 @@ class Mover:
     stream: int
     numbers: tuple      # spans of its horizontal and vertical operand
     frame: tuple        # what a change of those operands means in page space
+    end: int            # of the operator
+    line: tuple         # where the line of text starts then
     ops: list = field(default_factory=list)     # text drawn from here
 
 
@@ -89,7 +135,7 @@ class ShowOp:
     base: float         # baseline offset, perpendicular to the direction
     continues: bool     # starts where the previous operator's pen stopped
     hex: bool
-    actual_text: bool
+    actual_text: bool       # whether the file has another text for it that people do not see
     in_form: bool
     mcid: object = None  # innermost tagged-content mark
     tf: tuple = ()      # font name and size exactly as the page selects them
@@ -101,6 +147,25 @@ class ShowOp:
     alpha: float = 1        # opacity of its letters
     outline: float = 0      # width of the line around the letters, in page units
     loose: bool = False     # its letters are placed one by one, not by the widths in the file
+    again: bool = False     # the page draws the block it is in more than once
+    mask: bool = False      # a soft mask decides how much of it is seen
+    cut: int = 0            # its text object, if the letters limit what is drawn later
+    behind: bool = False    # it is seen through such letters itself
+    pattern: bool = False   # its letters are filled with a gradient or something else that repeats
+    blend: str = ""         # how its colour mixes with what is below, if it does
+    layer: tuple = ()       # the instructions around it in its stream that put it in a layer
+
+    @property
+    def fixed(self) -> str:
+        """Why it cannot be moved, if something around it is the reason."""
+        return MASKED if self.mask else BEHIND if self.behind else PATTERN if self.pattern else ""
+
+    def changeable(self, doing: str):
+        """Refuse to change letters that cannot be changed on their own."""
+        if self.again:
+            raise EditError(REPEATED)
+        if self.actual_text:
+            raise EditError(f"This text carries a separate hidden reading text. {doing}")
 
     @property
     def unseen(self) -> bool:
@@ -136,6 +201,12 @@ class ShowOp:
         return abs(self.size) * math.hypot(m[2], m[3]) * self.font.em
 
     @cached_property
+    def seen(self) -> bool:
+        """Whether it draws anything. Some fonts say of a check box or a bullet that it is a space."""
+        codes = [i[1].code for i in self.items if i[0] == "char"]
+        return any(box[0] < box[2] for _, box in self.font.looks(codes).values())
+
+    @cached_property
     def reach(self) -> tuple[float, float]:
         """How far its letters go below and above the baseline, as seen along the line."""
         m, down, up = self.matrix, self.font.descent * self.height, self.font.ascent * self.height
@@ -156,6 +227,7 @@ class Line:
     marks: list = field(default_factory=list)       # [(letter it stands behind, characters)]
     host: object = None         # the line that this one is such a mark of
     tags: object = None         # what the file says about its paragraphs
+    place: tuple = ()           # which line of the file it was, if it has been moved since
 
     @property
     def text(self) -> str:
@@ -230,32 +302,116 @@ class PageText:
     ops: dict = field(default_factory=dict)      # stream number -> [ShowOp]
     lines: list = field(default_factory=list)
     first: list = field(default_factory=list)       # the lines when the file was opened
+    heights: tuple = (None, ())     # those lines by their height, and what they were made from
     box: tuple = ()             # the visible part of the page
     # Movers that depend on each other, in order: all but the first are relative.
     chains: list = field(default_factory=list)
     spacing: dict = field(default_factory=dict)     # what edit._Spacing learned, by line and font
     number: int = 0             # of the page in the document, from 0
-    # Parts of the content that draw shapes, as (stream, start, end, matrix), and what the
-    # module follow found in them once something was edited.
+    # Parts of the content that draw shapes, as (stream, start, end, matrix, first colour, clip,
+    # opacity, resources of a name in the colour), and what the module follow found in them once
+    # something was edited.
     drawings: list = field(default_factory=list)
-    curves: list = field(default_factory=list)      # the same for those without a straight line
+    curves: list = field(default_factory=list)      # those without a straight line, without a colour
     shapes: list | None = None
     areas: list | None = None
+    scene: object = None        # what the module objects found: lines, boxes and pictures
     # Found by the module drawn: letters that are shapes under invisible text, and the numbers of
     # lines that have nothing but a picture under it.
     drawn: dict | None = None
     pictured: frozenset | None = None
     problem: str = ""           # why there are no lines, if that is not how the page is
+    lost: bool = False          # whether it draws text with a font that is not in the file
     # A page can store its content in parts, and an instruction can begin in one part and end in
     # the next. Such a part is read, and its spans are counted, with what the one before it left
     # unfinished: part -> (that text, the part before, where it starts there).
     heads: dict = field(default_factory=dict)
+    within: dict = field(default_factory=dict)  # stream number -> {the reusable blocks it draws}
+    parts: list = field(default_factory=list)   # the numbers of these parts, in order
+    again: set = field(default_factory=set)     # content that is drawn more than once
+    spoken: dict = field(default_factory=dict)  # stream number -> whether it holds text
     source: object = None       # the open file it was read from, which has to stay open
+    said: tuple = (None, {})    # the lines, and the same by their text, once somebody looked for one
+    alone: tuple = (None, [])   # the lines, and what spaces() found then
+
+    def spaces(self) -> list:
+        """[(operator, where its spaces begin, whether other text begins where it ends)] from the lowest one up.
+
+        These draw only spaces and are in no line. Many programs write one into each empty cell and each empty
+        line. Nobody sees it, but for a program that sorts letters by their place, it tears a word that comes
+        to stand there.
+        """
+        if self.alone[0] is not self.lines:
+            own = {id(t.op) for ln in self.lines for c in (*ln.chars, *(m for _, run in ln.marks for m in run))
+                   for t in (c, *c.copies)}
+            out, after = [], {op.order: op for some in self.ops.values() for op in some}
+            for some in self.ops.values():
+                for op in some:
+                    chars = [i[1] for i in op.items if i[0] == "char"]
+                    if id(op) in own or op.font.vertical or op.fixed or op.again or op.cut or op.actual_text \
+                            or not chars or not all(c.text.isspace() for c in chars):
+                        continue
+                    next_ = after.get(op.order + 1)
+                    out.append((op, [c.x0 for c in chars], next_ is not None and next_.continues))
+            self.alone = self.lines, sorted(out, key=lambda t: t[0].base)
+        return self.alone[1]
+
+    def without_spaces(self, line, ends, up=0.0) -> dict:
+        """stream -> edits that take out the spaces that would lie on a line, from one end to the other.
+
+        up: how much higher the line is then. Only streams with text of the line are changed.
+        """
+        out, base, streams = {}, line.base + up, {op.stream for op in line.ops}
+        some = self.spaces()
+        for k in range(bisect_left(some, base - 3, key=lambda t: t[0].base), len(some)):
+            op, places, goes_on = some[k]
+            if op.base > base + 3:
+                break
+            if not goes_on and op.stream in streams and abs(op.angle - line.angle) < 0.01 \
+                    and abs(op.base - base) <= max(0.12 * op.height, 0.3) \
+                    and any(ends[0] - 0.1 < x < ends[1] for x in places) and not op.seen:
+                out.setdefault(op.stream, []).append((op.start, op.end, op.prefix.strip()))
+        return out
+
+    def saying(self, text: str) -> list:
+        """The lines with this text."""
+        if self.said[0] is not self.lines:
+            by: dict = {}
+            for line in self.lines:
+                by.setdefault(line.text, []).append(line)
+            self.said = self.lines, by
+        return self.said[1].get(text, [])
 
     def data(self, doc, sid: int) -> bytes:
         """The content of a stream as the page was read, which is what all spans refer to."""
         head = self.heads.get(sid)
         return head[0] + doc.stream_data(sid) if head else doc.stream_data(sid)
+
+    def repeat(self, sid: int):
+        """Note that some content is drawn once more, with the blocks in it.
+
+        Only its first place is known. An edit there would show in the others too.
+        """
+        for n in reach(sid, self.within, self.again):
+            self.again.add(n)
+            for op in self.ops.get(n, ()):
+                op.again = True
+
+    def says(self, sid: int) -> bool:
+        """Whether some content holds text, by itself or in the blocks that it draws."""
+        if sid not in self.spoken:
+            self.spoken[sid] = any(self.ops.get(n) for n in reach(sid, self.within))
+        return self.spoken[sid]
+
+
+def reach(sid: int, within: dict, known=()) -> set[int]:
+    """Some content and all blocks in it, except known ones. within: stream -> what it draws."""
+    out, todo = set(), [sid]
+    while todo:
+        if (n := todo.pop()) not in out and n not in known:
+            out.add(n)
+            todo += within.get(n, ())
+    return out
 
 
 @dataclass
@@ -270,13 +426,39 @@ class _State:
     tl: float = 0
     rise: float = 0
     clip: tuple = ()
-    space: bytes = b""          # the operator that chose the color space, if there was one
+    space: bytes = b"/DeviceGray cs"    # what chooses the kind of its colour
     fill: bytes = b"0 g"
     fill_res: object = None     # resources that a name in it belongs to
     mode: bytes = b"0"
     width: float = 1            # of lines, and of the outline of letters
     alpha: float = 1            # opacity of what is filled
+    mask: bool = False
+    masked: bool = False        # a mask lies on all of the reusable block that this is in
+    behind: bool = False        # letters limit what is drawn
+    blend: str = ""
 
+
+# These set a colour and choose its kind, which counts for a later sc.
+KINDS = {b"g": b"/DeviceGray cs", b"rg": b"/DeviceRGB cs", b"k": b"/DeviceCMYK cs"}
+
+
+def fill_after(fill: bytes, data: bytes, start: int, end: int) -> bytes:
+    """The colour for filling after these path operators, given the one before them. Empty if unknown."""
+    for m in _FILL.finditer(data, start, end):
+        if m.end() - m.start() > MOST_COLOUR or m[2] == b"sc" and not fill:
+            fill = b""
+            continue
+        text = b" ".join(m[0].replace(b"\0", b" ").split())
+        if m[2] == b"sc":
+            text = (KINDS.get(fill.rsplit(None, 1)[-1]) or fill[:fill.find(b" cs") + 3]) + b" " + text
+        fill = text
+    return fill
+
+
+def _short(colour: bytes) -> bytes:
+    if len(colour) > MOST_COLOUR:
+        raise TooMuch
+    return colour
 
 # Drawing operators that say nothing about text. Skipping them in one go keeps pages with
 # large drawings quick; reading them one by one takes most of the time there.
@@ -287,8 +469,13 @@ _DRAWING = re.compile(
 # The rest of an array of numbers and strings, as in nearly every line of text.
 _FLAT = re.compile(rb"(?:[^\[\]<>(){}/%]++|\((?:[^()\\]++|\\.)*+\)|<[0-9A-Fa-f\x00\t\n\x0c\r ]*+>)*+\]",
                    re.S)
+_SEGMENT = re.compile(rb"(?<![-+.\d])([-+.\d]++)" + _WS + rb"++([-+.\d]++)" + _WS + rb"++(m" + _WS + rb"++)?+"
+                      rb"([-+.\d]++)" + _WS + rb"++([-+.\d]++)" + _WS + rb"++(re|l)(?=" + _WS + rb"|$)")
+MOST_WALLS = 300_000        # bytes of drawings that are searched for lines between the cells of a table
 PAINT = re.compile(rb"(?<![^\x00\t\n\x0c\r ])(?:[SsFn]|[fBb]\*?)(?![^\x00\t\n\x0c\r ])")
 _PATH = re.compile(rb"(?<![^\x00\t\n\x0c\r ])(?:re|[mlcvyh])(?![^\x00\t\n\x0c\r ])")
+_CLIPS = re.compile(rb"(?<![^\x00\t\n\x0c\r ])W\*?(?![^\x00\t\n\x0c\r ])")
+_SPOTS = re.compile(rb"((?:[-+.\d]++" + _WS + rb"++)++)(re|[mlcvy])(?=" + _WS + rb"|\Z)")
 _FILL = re.compile(rb"(?<![-+.\d])((?:[-+.\d]++" + _WS + rb"++){1,4})(rg|g|k|sc)(?=" + _WS + rb"|$)")
 _LAST_NUMBER = re.compile(rb"(?<![^\x00\t\n\x0c\r ])(\d+\.?\d*|\.\d+)" + _WS + rb"+\Z")
 _FRAME = re.compile(rb"(" + _WS + rb"*+(?:[-+.\d]++" + _WS + rb"++)*+)(cm|q|Q)(?=" + _WS + rb"|$)")
@@ -297,10 +484,45 @@ _BROKEN = (DamagedPdf, pikepdf.PdfError, ValueError, TypeError, KeyError, IndexE
 
 
 LONG_PATH = 20_000          # bytes; a path that is longer is not looked at for its clip
+MOST_NAME = 400             # bytes of a name; the standard allows 127, each written with three
 
 
 class TooMuch(Exception):
     """A page that would keep the program busy for ever."""
+
+    def __init__(self, text="This page holds more than this program can take apart."):
+        super().__init__(text)
+
+
+class Unfinished(DamagedPdf):
+    """The content stops inside a list, which can go on in the next part of the page."""
+
+
+def closing(data: bytes, kind: str, pos: int) -> int:
+    """Where a list ("[") or dictionary ("<<") ends that has just begun."""
+    if kind == "[" and (flat := _FLAT.match(data, pos)):
+        return flat.end()
+    depth, n = 1, 0
+    while depth:
+        tok = next_token(data, pos)
+        n += 1
+        if n > MOST_WORK // 4:
+            raise TooMuch
+        if tok is None:
+            raise Unfinished("unterminated array in page content")
+        depth += (tok[0] in ("[", "<<")) - (tok[0] in ("]", ">>"))
+        pos = tok[2]
+    return pos
+
+
+def blend_mode(gs) -> str:
+    """How some settings mix a colour with what is below it, or nothing if they just cover it."""
+    way = gs.get("/BM")
+    if isinstance(way, pikepdf.Array):      # several to choose from
+        way = way[0] if len(way) else None
+    if not isinstance(way, pikepdf.Name) or way in ("/Normal", "/Compatible"):
+        return ""
+    return str(way)[:MOST_NAME]
 
 
 class _Budget:
@@ -312,7 +534,7 @@ class _Budget:
     def spend(self, steps: int):
         self.left -= steps
         if self.left < 0:
-            raise TooMuch("This page holds more than this program can take apart.")
+            raise TooMuch
 
 
 class Interpreter:
@@ -320,7 +542,6 @@ class Interpreter:
         """swap: content that has replaced that of some of the file's streams, by number."""
         self.swap = swap or {}
         self.budget = _Budget()
-        self.again: set[int] = set()        # forms that are drawn more than once
         self.fonts = fonts
         self.result = PageText()
         self.state = _State()
@@ -329,8 +550,10 @@ class Interpreter:
         self.continues = False
         self.marks = []
         self.chain: list[Mover] = []
-        self.shown = 0
+        self.shown = self.objects = 0       # how many times text was shown, and text objects
+        self.cuts = False       # whether letters of this text object limit what comes later
         self.misfits: list[ShowOp] = []     # operators with letters of an unlikely width
+        self.drawn: list = []       # PageText.drawings with the content itself
 
     def page(self, page: pikepdf.Page) -> PageText:
         contents = page.obj.get("/Contents")
@@ -347,12 +570,38 @@ class Interpreter:
                 left = self._run(s, resources, 0, left)
             if self.misfits:
                 self._own_widths()
-            self.result.lines = build_lines(self.result.ops, self.budget)
+            self.result.lines = build_lines(self.result.ops, self.budget, self._walls)
         except (TooMuch, ValueError, OverflowError, ZeroDivisionError) as exc:
             # Without its text the page can be looked at, but not edited.
             self.result = PageText(problem=str(exc) if isinstance(exc, TooMuch) else
                                    "The text of this page is placed in a way that makes no sense.")
         return self.result
+
+    def _walls(self) -> list[tuple]:
+        """(x, y, x, y, whether it is a thin line) of straight lines on the page and edges of boxes."""
+        out, left = [], MOST_WALLS
+        for data, start, end, ctm in self.drawn:
+            left -= end - start
+            if left < 0:
+                break
+            at = start
+            for paint in PAINT.finditer(data, start, end):
+                a, at = at, paint.end()
+                if paint[0] == b"n":
+                    continue            # it only limits what is drawn, and cannot be seen
+                for m in _SEGMENT.finditer(data, a, paint.start()):
+                    x, y, u, v = (number(m[k]) for k in (1, 2, 4, 5))
+                    if (m[6] == b"re") == bool(m[3]):
+                        continue
+                    if not m[3]:
+                        u, v = x + u, y + v
+                    (x0, y0), (x1, y1) = apply(ctm, x, y), apply(ctm, u, v)
+                    if m[3] or min(abs(x1 - x0), abs(y1 - y0)) < 2.5:
+                        out.append((x0, y0, x1, y1, True))
+                    else:
+                        out += [(x0, y0, x0, y1, False), (x1, y0, x1, y1, False),
+                                (x0, y0, x1, y0, False), (x0, y1, x1, y1, False)]
+        return out
 
     def _own_widths(self):
         """Find letters whose stated width is wrong and does not matter, and use the real one.
@@ -386,7 +635,7 @@ class Interpreter:
 
     def _push(self):
         if len(self.stack) > 100_000:
-            raise TooMuch("This page holds more than this program can take apart.")
+            raise TooMuch
         self.stack.append(copy(self.state))
 
     def _run(self, stream, resources, depth, left=None) -> tuple | None:
@@ -395,16 +644,13 @@ class Interpreter:
         Returns the same about this one, as (text, stream number, where it starts).
         """
         sid = stream.objgen[0]
-        if sid in self.result.ops:      # a form drawn twice: positions are ambiguous
-            if sid not in self.again:
-                self.again.add(sid)
-                for op in self.result.ops[sid]:
-                    op.actual_text = True
+        if sid in self.result.ops:
+            self.result.repeat(sid)
             return
         try:
             data = self.swap[sid] if sid in self.swap else take(stream, MOST_CONTENT)
         except TooLarge as exc:
-            raise TooMuch("This page holds more than this program can take apart.") from exc
+            raise TooMuch from exc
         except _BROKEN:
             return      # viewers cannot draw this part either
         if left:
@@ -412,18 +658,22 @@ class Interpreter:
             data = left[0] + data
         self.budget.spend(len(data) // 64)      # it had to be unpacked, whatever is in it
         ops = self.result.ops.setdefault(sid, [])
+        if not depth:
+            self.result.parts.append(sid)
         args, pos, spend = [], 0, self.budget.spend
         while True:
             spend(1)
             if not args:
                 if m := _DRAWING.match(data, pos):
-                    end = m.end()
+                    end, st = m.end(), self.state
+                    look = st.fill, st.clip, st.alpha if not (st.mask or st.masked or st.behind) else 0.5, st.fill_res
                     if data.find(b"W", pos, end) >= 0:
                         self._clip(data[pos:end])
                     self._color(data, pos, end)
                     self._width(data, pos, end)
                     if data.find(b"re", pos, end) >= 0 or data.find(b"l", pos, end) >= 0:
-                        self.result.drawings.append((sid, pos, end, self.state.ctm))
+                        self.result.drawings.append((sid, pos, end, st.ctm, *look))
+                        self.drawn.append((data, pos, end, self.state.ctm))
                     elif data.find(b"c", pos, end) >= 0:
                         self.result.curves.append((sid, pos, end, self.state.ctm))
                     pos = end
@@ -445,9 +695,10 @@ class Interpreter:
                     break
                 kind, s, pos = tok
                 if kind in ("[", "<<"):
-                    flat = _FLAT.match(data, pos) if kind == "[" else None
-                    pos = flat.end() if flat else self._skip(data, pos)
+                    pos = closing(data, kind, pos)
                     spend((pos - s) // 16)
+                elif kind == "name" and pos - s > MOST_NAME:
+                    raise TooMuch
             except DamagedPdf:      # breaks off in the middle; what was read still holds
                 if data[s:s + 1] == b"[":
                     args.append(("[", s, len(data)))
@@ -479,7 +730,7 @@ class Interpreter:
         """Where the last instruction begins that has no end here; a shape needs to be painted."""
         for found in (self.result.drawings, self.result.curves):
             if found and found[-1][0] == sid and not data[found[-1][2]:start].strip(WS):
-                _, a, b, _ = found[-1]
+                _, a, b, *_ = found[-1]
                 for paint in PAINT.finditer(data, a, b):
                     a = paint.end()
                 if _PATH.search(data, a, b):
@@ -494,11 +745,14 @@ class Interpreter:
         for a in (max(start, end - 160), start):
             last = next(iter(deque(_FILL.finditer(data, a, end), 1)), None)
             if last and (last.start() > a or a == start):
-                st, text = self.state, b" ".join(last[0].replace(b"\0", b" ").split())
+                st, text = self.state, b" ".join(_short(last[0]).replace(b"\0", b" ").split())
                 if last[2] == b"sc":
-                    st.fill = (st.space + b" " + text).strip()
+                    for m in _FILL.finditer(data, start, last.start()):
+                        if m[2] != b"sc":       # it also chose the kind of the colour
+                            st.space, st.fill_res = KINDS[m[2]], None
+                    st.fill = st.space + b" " + text
                 else:
-                    st.space, st.fill, st.fill_res = b"", text, None
+                    st.space, st.fill, st.fill_res = KINDS[last[2]], text, None
                 return
 
     def _width(self, data, start, end):
@@ -510,51 +764,41 @@ class Interpreter:
                 return
 
     def _clip(self, drawing: bytes):
-        """Note the clips that these path operators set, as far as they are rectangles."""
+        """Note the clips that these path operators set: the box around each of them.
+
+        Curves and several rectangles show less than that, so it is on the safe side.
+        """
         at = 0
         for paint in PAINT.finditer(drawing):
             path, at = drawing[at:paint.start()], paint.end()
-            if len(path) > LONG_PATH:       # it is no rectangle; without it more is shown, not less
-                continue
-            words = path.replace(b"\0", b" ").split()
-            end = next((i for i, w in enumerate(words) if w in (b"W", b"W*")), 0)
-            spots = [i for i in range(4, end) if words[i] == b"re"]
-            if not spots or any(w in (b"m", b"l", b"c", b"v", b"y") for w in words[:end]):
-                continue
-            # Several rectangles show less than the box around them, so that is on the safe side.
-            boxes = [(x, y, x + w, y + h) for x, y, w, h in
-                     ([number(n) for n in words[i - 4:i]] for i in spots)]
-            self._clip_to((min(min(b[0], b[2]) for b in boxes), min(min(b[1], b[3]) for b in boxes),
-                           max(max(b[0], b[2]) for b in boxes), max(max(b[1], b[3]) for b in boxes)))
+            if len(path) > LONG_PATH or not (cut := _CLIPS.search(path)):
+                continue                    # without a clip more is shown, not less
+            xs, ys = [], []
+            for m in _SPOTS.finditer(path, 0, cut.start()):
+                v = [number(n) for n in m[1].replace(b"\0", b" ").split()]
+                if m[2] == b"re":
+                    if len(v) < 4:
+                        continue
+                    x, y, w, h = v[-4:]
+                    v = [x, y, x + w, y + h]
+                xs += v[0::2]
+                ys += v[1::2]
+            if xs and ys:
+                self._clip_to((min(xs), min(ys), max(xs), max(ys)))
 
     def _clip_to(self, box):
-        m = self.state.ctm
-        size = max(map(abs, m[:4])) * 1e-6
-        if max(abs(m[1]), abs(m[2])) > size and max(abs(m[0]), abs(m[3])) > size:
-            return      # it stands at an angle, so it is no box on the page
-        (a, b), (c, d) = apply(m, box[0], box[1]), apply(m, box[2], box[3])
-        self.state.clip = meet(self.state.clip, (min(a, c), min(b, d), max(a, c), max(b, d)))
+        x0, y0, x1, y1 = box
+        xs, ys = zip(*(apply(self.state.ctm, *p) for p in ((x0, y0), (x1, y0), (x1, y1), (x0, y1))))
+        self.state.clip = meet(self.state.clip, (min(xs), min(ys), max(xs), max(ys)))
 
-    def _skip(self, data, pos):
-        depth, n = 1, 0
-        while depth:
-            tok = next_token(data, pos)
-            n += 1
-            if n > MOST_WORK // 4:
-                raise TooMuch("This page holds more than this program can take apart.")
-            if tok is None:
-                raise DamagedPdf("unterminated array in page content")
-            depth += (tok[0] in ("[", "<<")) - (tok[0] in ("]", ">>"))
-            pos = tok[2]
-        return pos
-
-    def _move(self, x, y, name, args, sid):
-        self._mover(name, args, sid, mul(self.tlm, self.state.ctm))
+    def _move(self, x, y, name, args, sid, end):
         self.tlm = self.tm = mul((1, 0, 0, 1, x, y), self.tlm)
+        self._mover(name, args, sid, mul(self.tlm, self.state.ctm), end)
 
-    def _mover(self, name, args, sid, frame):
+    def _mover(self, name, args, sid, frame, end):
         self.continues = False
-        self.chain.append(Mover(name, sid, tuple((a[1], a[2]) for a in args[-2:]), frame[:4]))
+        self.chain.append(Mover(name, sid, tuple((a[1], a[2]) for a in args[-2:]), frame[:4], end,
+                                self.tlm))
 
     def _new_chain(self):
         self.chain = []
@@ -571,26 +815,30 @@ class Interpreter:
                     st.tw, st.tc = number(a), number(b)
                     prefix = a + b" Tw " + b + b" Tc "
                 prefix += b"T* "
-                self._move(0, -st.tl, name, (), sid)
+                self._move(0, -st.tl, name, (), sid, e)
             self._show(arg, name, prefix, args, data, sid, e, ops, depth, res)
             return
         if name in (b"BDC", b"BMC"):
             actual = any(x[0] == "<<" and b"/ActualText" in data[x[1]:x[2]]
                          for x in args) or self._named_actual_text(args, data, res)
             tag = re.search(rb"/MCID\s*(\d+)", data[args[-1][1]:args[-1][2]]) if args else None
-            outer = self.marks[-1][1] if self.marks else None
-            self.marks.append((actual, (sid, int(tag[1])) if tag else outer))
+            _, outer, layers = self.marks[-1] if self.marks else (False, None, ())
+            if len(args) > 1 and data[args[-2][1]:args[-2][2]] == b"/OC":
+                self.budget.spend(4 * len(layers))
+                layers = (*layers, (sid if depth else 0, data[args[-2][1]:e]))
+            self.marks.append((actual, (sid, int(tag[1])) if tag else outer, layers))
             return
         if name == b"EMC":
             if self.marks:
                 self.marks.pop()
             return
         if name == b"cs":
-            st.space = st.fill = data[args[-1][1]:args[-1][2]] + b" cs"
+            st.space = st.fill = _short(data[args[-1][1]:args[-1][2]]) + b" cs"
             st.fill_res = res
         elif name == b"scn":
-            st.fill = b" ".join(filter(None, (st.space, data[args[0][1]:args[-1][2]], b"scn")))
-            st.fill_res = res
+            st.fill = b" ".join((st.space, _short(data[args[0][1]:args[-1][2]]), b"scn"))
+            if args[-1][0] == "name":       # of a pattern
+                st.fill_res = res
         elif name == b"w":
             st.width = number(data[args[-1][1]:args[-1][2]])
         elif name == b"Tr":
@@ -601,27 +849,33 @@ class Interpreter:
             if self.stack:
                 self.state = self.stack.pop()
         elif name == b"Do":
-            self._form(data[args[-1][1]:args[-1][2]], res, depth)
+            self._form(data[args[-1][1]:args[-1][2]], res, depth, sid)
         elif name == b"BT":
             self.tm = self.tlm = IDENTITY
-            self.continues = False
+            self.objects += 1
+            self.continues = self.cuts = False
             self._new_chain()
+        elif name == b"ET":
+            st.behind = st.behind or self.cuts
         elif name == b"T*":
-            self._move(0, -st.tl, name, (), sid)
+            self._move(0, -st.tl, name, (), sid, e)
         elif name == b"Tf":
             key = data[args[-2][1]:args[-2][2]]
             st.size = number(data[args[-1][1]:args[-1][2]])
             st.tf = key, data[args[-1][1]:args[-1][2]]
             fonts = res.get("/Font", {})
-            key = "/" + re.sub(r"#([0-9A-Fa-f]{2})", lambda m: chr(int(m[1], 16)),
-                               key[1:].decode("latin-1"))
+            key = clean_name(key)
             st.font = self.fonts.get(fonts[key]) if key in fonts else None
         elif name == b"gs":
-            gs = res.get("/ExtGState", {}).get(data[args[-1][1]:args[-1][2]].decode("latin-1"))
+            gs = res.get("/ExtGState", {}).get(clean_name(data[args[-1][1]:args[-1][2]]))
+            if gs is not None and "/SMask" in gs:
+                st.mask = isinstance(gs.SMask, pikepdf.Dictionary)
             if gs is not None and "/LW" in gs:
                 st.width = float(gs.LW)
             if gs is not None and "/ca" in gs:
                 st.alpha = float(gs.ca)
+            if gs is not None and "/BM" in gs:
+                st.blend = blend_mode(gs)
             if gs is not None and "/Font" in gs:
                 st.font = self.fonts.get(gs.Font[0])
                 st.size = float(gs.Font[1])
@@ -635,11 +889,11 @@ class Interpreter:
                     raise ValueError
                 self.tm = self.tlm = tuple(n[-6:])
                 self._new_chain()
-                self._mover(name, args, sid, st.ctm)
+                self._mover(name, args, sid, st.ctm, e)
             elif name in (b"Td", b"TD"):
                 if name == b"TD":
                     st.tl = -n[-1]
-                self._move(n[-2], n[-1], name, args, sid)
+                self._move(n[-2], n[-1], name, args, sid, e)
             elif name == b"Tc":
                 st.tc = n[-1]
             elif name == b"Tw":
@@ -658,22 +912,28 @@ class Interpreter:
         props = res.get("/Properties", {}).get(data[args[-1][1]:args[-1][2]].decode("latin-1"))
         return isinstance(props, pikepdf.Dictionary) and "/ActualText" in props
 
-    def _form(self, name, res, depth):
+    def _form(self, name, res, depth, sid):
         x = res.get("/XObject", {}).get(name.decode("latin-1"))
         if x is None or x.get("/Subtype") != "/Form" or depth > 12:
             return
-        saved = (_State(**vars(self.state)), self.stack, self.tm, self.tlm, self.marks)
+        if x.objgen[0] not in self.result.ops:
+            self.result.within.setdefault(sid, set()).add(x.objgen[0])
+        saved = (_State(**vars(self.state)), self.stack, self.tm, self.tlm, self.marks,
+                 self.chain, self.continues, self.cuts)
         self.stack, self.marks = [], list(self.marks)
+        self.state.masked = self.state.masked or self.state.mask
         if "/Matrix" in x:
             self.state.ctm = mul(tuple(float(v) for v in x.Matrix), self.state.ctm)
         if "/BBox" in x:
             b = [float(v) for v in x.BBox]
             self._clip_to((min(b[0], b[2]), min(b[1], b[3]), max(b[0], b[2]), max(b[1], b[3])))
         self._run(x, x.get("/Resources", res), depth + 1)
-        self.state, self.stack, self.tm, self.tlm, self.marks = saved
+        (self.state, self.stack, self.tm, self.tlm, self.marks,
+         self.chain, self.continues, self.cuts) = saved
 
     def _show(self, arg, name, prefix, args, data, sid, end, ops, depth, res):
         st, font = self.state, self.state.font
+        self.result.lost |= font is None
         if font is None or not st.size:
             return
         start = args[-3][1] if name == b'"' else arg[1]
@@ -684,15 +944,23 @@ class Interpreter:
         flip = -1 if st.size * st.th < 0 else 1
         dx, dy = m[0] / unit * flip, m[1] / unit * flip
         ox, oy = apply(m, 0, st.rise)
+        cuts, here = st.mode in (b"4", b"5", b"6", b"7"), sid if depth else 0
+        self.cuts = self.cuts or cuts
+        layers = self.marks[-1][2] if self.marks else ()
+        self.budget.spend(len(layers))
         op = ShowOp(sid, start, end, name, prefix, [], font, st.size, st.tc, st.tw, st.th,
                     st.rise, m, unit * flip, math.atan2(dy, dx), -ox * dy + oy * dx,
                     self.continues, False, any(m[0] for m in self.marks), depth > 0,
                     self.marks[-1][1] if self.marks else None, st.tf, res, st.clip,
                     st.fill if st.fill_res is None or st.fill_res is res else None, st.mode,
-                    alpha=st.alpha)
+                    alpha=st.alpha, mask=st.mask or st.masked, cut=self.objects if cuts else 0,
+                    behind=st.behind,
+                    pattern=st.fill.endswith(b" scn") and st.mode in (b"0", b"2", b"4", b"6")
+                    and st.fill.split()[-2].startswith(b"/"), blend=st.blend,
+                    layer=tuple(text for where, text in layers if where == here))
         self.shown += 1
         op.order = self.shown
-        if st.mode in (b"1", b"2", b"5", b"6"):
+        if st.mode in OUTLINED:
             c = st.ctm
             op.outline = st.width * math.sqrt(abs(c[0] * c[3] - c[1] * c[2]))
         spend = self.budget.spend
@@ -816,19 +1084,19 @@ def _half_copied(lines: list[Line], budget: _Budget) -> set:
     return out
 
 
-def build_lines(ops_by_stream: dict, budget: _Budget | None = None) -> list[Line]:
-    """Put the characters of a page together to lines of text."""
+def build_lines(ops_by_stream: dict, budget: _Budget | None = None, walls=list) -> list[Line]:
+    """Put the characters of a page together to lines of text. walls: gives the lines drawn on it."""
     budget = budget or _Budget()
     ops = [op for some in ops_by_stream.values() for op in some]
     below = _find_copies(ops, set())
-    lines = _rows(ops_by_stream, below, budget)
+    lines = _rows(ops_by_stream, below, budget, walls)
     wrong = _half_copied(lines, budget) if below else ()
     if wrong:
         for op in ops:
             for kind, c, *_ in op.items:
                 if kind == "char":
                     c.copies = ()
-        lines = _rows(ops_by_stream, _find_copies(ops, wrong), budget)
+        lines = _rows(ops_by_stream, _find_copies(ops, wrong), budget, walls)
     return lines
 
 
@@ -894,10 +1162,32 @@ def _apart(chars: list, budget: _Budget) -> list[list]:
     return [sorted(p, key=lambda c: c.x0) for _, p in parts] if len(parts) > 1 else [chars]
 
 
-def _rows(ops_by_stream: dict, below: set, budget: _Budget) -> list[Line]:
+def _off_words(chars: list, blanks: set) -> list:
+    """The characters of a row, without the operators of spaces that lie on a word.
+
+    Many programs write a space into each empty cell and empty line, as an operator of its own, or a blank of a
+    form as many of them. Where text was put on one, none of its spaces is a part of that text.
+    blanks: the ids of the operators that draw only spaces.
+    """
+    rest, off = [c for c in chars if id(c.op) not in blanks], set()
+    for c in chars if rest else ():
+        if id(c.op) not in blanks or id(c.op) in off:
+            continue
+        k = bisect_right(rest, c.x0, key=lambda o: o.x0)
+        up, low = rest[k - 1] if k else None, rest[k] if k < len(rest) else None
+        near = 0.05 * (up or low).op.em
+        if up and (c.x0 - up.x0 < near < up.x1 - up.x0 or low and up.op is low.op
+                   and low.x0 - up.x1 <= SPACE_GAP * up.op.em) \
+                or low and low.x0 - c.x0 < near < c.x1 - low.x0 and (not up or c.x0 - up.x1 > near):
+            off.add(id(c.op))
+    return [c for c in chars if id(c.op) not in off] if off else chars
+
+
+def _rows(ops_by_stream: dict, below: set, budget: _Budget, walls) -> list[Line]:
     """build_lines without the characters given by their ids."""
     order: list = []
     heights: list = []      # (baseline, place in order), sorted
+    blanks: set[int] = set()        # operators that draw nothing but spaces
     for ops in ops_by_stream.values():
         for op in ops:
             chars = [i[1] for i in op.items if i[0] == "char"]
@@ -905,6 +1195,8 @@ def _rows(ops_by_stream: dict, below: set, budget: _Budget) -> list[Line]:
                 chars = [c for c in chars if id(c) not in below]
             if not chars or op.font.vertical:
                 continue
+            if all(c.text.isspace() for c in chars):
+                blanks.add(id(op))
             tol = max(op.height * 0.12, 0.3)
             near = heights[bisect_left(heights, (op.base - tol,)):
                            bisect_right(heights, (op.base + tol, len(order)))]
@@ -918,9 +1210,11 @@ def _rows(ops_by_stream: dict, below: set, budget: _Budget) -> list[Line]:
             else:
                 insort(heights, (op.base, len(order)))
                 order.append((op.angle, op.base, chars))
-    lines, rows = [], []
+    lines, rows, narrow = [], [], []
     for angle, base, row in order:
         row.sort(key=lambda c: c.x0)
+        if blanks and any(id(c.op) in blanks for c in row):
+            row = _off_words(row, blanks)
         rows += ((angle, base, part) for part in _apart(row, budget))
     for angle, base, chars in rows:
         current, last = [], None        # last: the character before
@@ -937,11 +1231,15 @@ def _rows(ops_by_stream: dict, below: set, budget: _Budget) -> list[Line]:
                                              and before.mcid != op.mcid):
                     lines.append(Line(current, angle, base))
                     current = []
-                elif not space and gap > SPACE_GAP * em:
-                    current.append(Char(" ", last.x1, c.x0))
+                else:
+                    if gap > 0.35 * em:
+                        narrow.append((len(lines), len(current), c.x0, em, gap))
+                    if not space:
+                        current.append(Char(" ", last.x1, c.x0))
             current.append(c)
             last = c
         lines.append(Line(current, angle, base))
+    lines = _between_columns(lines, narrow, _at_walls(lines, narrow, walls()) if narrow else {})
     lines = [ln for ln in lines if ln.text.strip()]
     lines = _join_at_marks(lines, budget)
     for ln in lines:
@@ -951,6 +1249,57 @@ def _rows(ops_by_stream: dict, below: set, budget: _Budget) -> list[Line]:
         ln.index = i
     _attach_marks(lines, budget)
     return lines
+
+
+def _at_walls(lines: list[Line], gaps: list, walls: list) -> dict[int, list]:
+    """{line: [character]} where a drawn line stands between two words, as between two cells."""
+    cuts: dict = {}
+    across: dict = {}       # angle of text -> what stands upright to it: (along the text, from, to, thin)
+    for i, k, x, em, gap in gaps if walls else ():
+        line = lines[i]
+        turn = round(line.angle, 2)
+        if turn not in across:
+            c, s = math.cos(line.angle), math.sin(line.angle)
+            across[turn] = sorted(
+                ((x0 + x1) / 2 * c + (y0 + y1) / 2 * s, *sorted((y0 * c - x0 * s, y1 * c - x1 * s)), thin)
+                for x0, y0, x1, y1, thin in walls if abs((x1 - x0) * c + (y1 - y0) * s) < 0.5) \
+                if abs(math.sin(2 * line.angle)) < 0.01 else []
+        some = across[turn]
+        start = next((c.x1 for c in reversed(line.chars[:k]) if c.text.strip()), x)
+        for _, low, high, thin in some[bisect_left(some, (start - 0.1 * em,)):
+                                       bisect_left(some, (x + 0.1 * em,))]:
+            if low <= line.base + 0.1 * em and high >= line.base + 0.6 * em \
+                    and high - low >= (0.9 if thin else 1.35) * em and (thin or gap > 0.6 * em):
+                cuts.setdefault(i, []).append(k)
+                break
+    return cuts
+
+
+def _between_columns(lines: list[Line], gaps: list, cuts: dict) -> list[Line]:
+    """Take lines apart where columns of text stand so close that the gap could be one of words.
+
+    gaps: (line, character behind it, where that is, em, its width). Words begin at one place in
+    several lines under each other only where a column does. cuts: where else to take a line apart.
+    """
+    found: dict = {}
+    for i, k, x, em, gap in gaps:
+        chars, wide = lines[i].chars, 12 * em
+        if gap > 0.6 * em and x - chars[0].x0 > wide and chars[-1].x1 - x > wide:
+            found.setdefault((round(lines[i].angle, 2), round(x)), []).append((lines[i].base, x, i, k, em))
+    for (angle, at), some in found.items():
+        near = sorted([*some, *found.get((angle, at + 1), ()), *found.get((angle, at - 1), ())])
+        for base, x, i, k, em in some:
+            around = near[bisect_left(near, (base - 6 * em,)):bisect_right(near, (base + 6 * em,))]
+            if len(around) > 3 and sum(abs(n[1] - x) < 0.5 for n in around[:200]) > 3:
+                cuts.setdefault(i, []).append(k)
+    out = []
+    for i, line in enumerate(lines):
+        start = 0
+        for k in sorted(set(cuts.get(i, ()))):
+            out.append(Line(line.chars[start:k], line.angle, line.base))
+            start = k + (line.chars[k].op is None)      # the gap itself was read as a space
+        out.append(Line(line.chars[start:], line.angle, line.base) if start else line)
+    return out
 
 
 def _marks(small: Line, line: Line) -> bool:

@@ -1,5 +1,7 @@
 """Sample files are generated, so the repository holds no one's documents."""
 import io
+import time
+from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
 
@@ -25,6 +27,20 @@ XMP = b"""<?xpacket begin="\xef\xbb\xbf" id="W5M0MpCehiHzreSzNTczkc9d"?>
  </rdf:RDF>
 </x:xmpmeta>
 """ + b" " * 600 + b'\n<?xpacket end="w"?>'
+
+
+@pytest.fixture
+def guessing(monkeypatch):
+    """Rows as the spacing of the text suggests them. The app takes only what is sure, and offers this as a choice."""
+    from samesamepdf.arrange import Work
+    monkeypatch.setattr(Work, "guess", True)
+
+
+@pytest.fixture(params=[False, True], ids=["sure", "guessing"])
+def either(request, monkeypatch):
+    """Both ways to find the row of a line of text: only what is sure, and what the spacing of the text suggests."""
+    from samesamepdf.arrange import Work
+    monkeypatch.setattr(Work, "guess", request.param)
 
 
 def standard() -> bytes:
@@ -94,12 +110,29 @@ def arial_subset(chars: str) -> bytes:
     return out.getvalue()
 
 
-def raw_pdf(text: bytes, fonts=(b"Helvetica", b"Helvetica-Bold")) -> bytes:
-    """A one-page file written by hand around the given drawing commands."""
+def _patience() -> float:
+    start, x = time.process_time(), 0
+    for i in range(1_000_000):
+        x += i * i % 7
+    return 300 * max(time.process_time() - start, 0.05)
+
+
+@contextmanager
+def quick(share: float = 1):
+    """A hostile file must not hold things up. What it may take depends on the computer, which can be
+    slow, hot or busy, so its speed is measured before and after."""
+    before, start = _patience(), time.process_time()
+    yield
+    took = time.process_time() - start
+    assert took < share * max(before, _patience())
+
+
+def raw_pdf(text: bytes, fonts=(b"Helvetica", b"Helvetica-Bold"), more=b"") -> bytes:
+    """A one-page file written by hand around the given drawing commands. more: other resources."""
     refs = b"".join(b"/F%d %d 0 R" % (i, i + 5) for i in range(1, len(fonts) + 1))
     objs = [b"<</Type/Catalog/Pages 2 0 R>>", b"<</Type/Pages/Count 1/Kids[3 0 R]>>",
             b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 400 300]/Contents 4 0 R"
-            b"/Resources<</Font<<" + refs + b">>>>>>",
+            b"/Resources<</Font<<" + refs + b">>" + more + b">>>>",
             b"<</Length 5 0 R>>\nstream\n" + text + b"\nendstream", b"%d" % len(text)]
     objs += [b"<</Type/Font/Subtype/Type1/BaseFont/" + f + b"/Encoding/WinAnsiEncoding>>"
              for f in fonts]
@@ -241,3 +274,80 @@ VARIANTS = {
 @pytest.fixture(params=VARIANTS)
 def variant(request):
     return lambda data: resave(data, **VARIANTS[request.param])
+
+
+ROWS = (("Item", "Qty", "Price"), ("Paper", "10", "4.50"), ("Pens", "2", "12.90"),
+        ("Lamp", "1", "39.00"))
+
+
+def table(rules="all", rows=ROWS, step=20, tagged=False, under="Text below") -> bytes:
+    """A table with lines around every row, or only above and below the rows ("ends").
+
+    tagged: with the structure that word processors write.
+    """
+    out, y, number = [b"0.5 w"], 270, 0
+    if rules == "all":
+        out.append(b"40 %d m 300 %d l S" % (y + 14, y + 14))
+    else:
+        out.append(b"40 %d m 300 %d l S 40 %d m 300 %d l S" % (y + 14, y + 14, y - 6, y - 6))
+    for k, cells in enumerate(rows):
+        for x, text in zip((50, 150, 230), cells):
+            show = b"BT /F1 10 Tf %d %d Td (%s) Tj ET" % (x, y, text.encode())
+            out.append(b"/P<</MCID %d>>BDC %s EMC" % (number, show) if tagged else show)
+            number += 1
+        if rules == "all" or k == len(rows) - 1:
+            out.append(b"40 %d m 300 %d l S" % (y - 6, y - 6))
+        y -= step
+    show = b"BT /F1 10 Tf 50 %d Td (%s) Tj ET" % (y - 20, under.encode())
+    out.append(b"/P<</MCID %d>>BDC %s EMC" % (number, show) if tagged else show)
+    data = raw_pdf(b"\n".join(out))
+    if not tagged:
+        return data
+    with pikepdf.open(io.BytesIO(data)) as pdf:
+        page, owners = pdf.pages[0].obj, []
+
+        def element(kind, parent, *marks):
+            e = pdf.make_indirect(Dictionary(Type=Name.StructElem, S=Name("/" + kind), P=parent,
+                                             Pg=page, K=pikepdf.Array(marks)))
+            if "/S" in parent or "/ParentTree" in parent:
+                parent.K.append(e)
+            owners.extend([e] * len(marks))
+            return e
+
+        root = pdf.make_indirect(Dictionary(Type=Name.StructTreeRoot, K=pikepdf.Array(),
+                                            ParentTree=Dictionary()))
+        body, number = element("Document", root), 0
+        grid = element("Table", body)
+        for cells in rows:
+            line = element("TR", grid)
+            for _ in cells:
+                element("P", element("TD", line), number)
+                number += 1
+        element("P", body, number)
+        root.ParentTree = pdf.make_indirect(Dictionary(Nums=[0, pikepdf.Array(owners)]))
+        page.StructParents, pdf.Root.StructTreeRoot = 0, root
+        pdf.Root.MarkInfo = Dictionary(Marked=True)
+        buf = io.BytesIO()
+        pdf.save(buf)
+    return buf.getvalue()
+
+
+def photo(width=60, height=30, color=(200, 30, 30), kind="JPEG", **more) -> bytes:
+    from PIL import Image
+    buf = io.BytesIO()
+    mode = "RGBA" if len(color) == 4 else "RGB"
+    Image.new(mode, (width, height), color).save(buf, kind, **more)
+    return buf.getvalue()
+
+
+def pictured(pages=1, box=(50, 200, 120, 60), kind="JPEG", **more) -> bytes:
+    """Pages that all show the same picture, with a line of text on each."""
+    from reportlab.lib.utils import ImageReader
+    buf, x = io.BytesIO(), ImageReader(io.BytesIO(photo(kind=kind, **more)))
+    c = canvas.Canvas(buf, pagesize=(400, 400), invariant=1)
+    for n in range(pages):
+        c.drawImage(x, *box, mask="auto")
+        c.drawString(50, 100, f"Page {n + 1} with a picture")
+        c.showPage()
+    c.save()
+    return buf.getvalue()

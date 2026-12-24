@@ -11,7 +11,6 @@ from PySide6.QtCore import QEvent, QPointF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QActionGroup, QIcon, QIntValidator, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
-    QFrame,
     QHBoxLayout,
     QLineEdit,
     QListWidget,
@@ -23,15 +22,17 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .. import flow
+from .. import flow, objects, rows
 from ..document import OFF_PAGE, ReadOnly, to_say
 from ..edit import EditError, alignment
 from ..fonts import prepare
 from ..rawpdf import DamagedPdf
-from ..verify import difference_steps, misplaced
+from ..verify import difference_steps, moved_wrongly
 from ..workers import LONG, Helpers, may_have, plain
 from . import theme
+from .arranging import Arranging, Bar, Ways
 from .canvas import Canvas, to_pixmap
+from .preferences import Preferences
 from .widgets import (
     HTML,
     Elided,
@@ -39,9 +40,11 @@ from .widgets import (
     Message,
     Rich,
     button,
+    keep_room,
     label,
     marked,
     may_change,
+    only_here,
     opens,
     pieces,
     row,
@@ -55,6 +58,7 @@ ERRORS = (EditError, ReadOnly, DamagedPdf)
 STAYS = {"left": "Left edge stays", "center": "Middle stays", "right": "Right edge stays",
          "width": "Both edges stay"}
 TIPS = {"left": "", "center": "", "right": "", "width": "The gaps between words take up the change"}
+TIGHT = 90              # percent of its room from which on it matters how much a line takes up
 THUMB = QSize(92, 122)
 MANY = 200              # changes that the list lays out in one go
 THUMBS_NEAR = 30        # pages on both sides of what is in view that get their picture early
@@ -63,21 +67,16 @@ BOXES = {"form": "This is a form box. This version cannot fill in forms yet, onl
          "note": "This is a stamp or a comment on top of the page. This version cannot change "
                  "those yet, only the text of the page.",
          "scan": "This is a picture of text, as on a scanned page. This version can search it, but "
-                 "not change it."}
+                 "not change it.",
+         "nothing": "There are no lines, boxes or pictures on this page."}
 ROLE = Qt.ItemDataRole.UserRole
 MOST_ROWS = 200
 ALONE = 8               # pages that are replaced sooner than helpers could be asked
 
 
-class LineBar(QFrame):
-    """The controls for the line being edited and what needs attention.
-
-    It keeps its place at the bottom of the page view, so it neither covers the text around the
-    line nor moves while somebody types. For a line down there it sits at the top.
-    """
-
+class LineBar(Bar):
     def __init__(self, parent, view):
-        super().__init__(parent, objectName="linebar")
+        super().__init__(parent)
         v = QVBoxLayout(self)
         v.setContentsMargins(8, 7, 8, 7)
         v.setSpacing(7)
@@ -96,9 +95,8 @@ class LineBar(QFrame):
             self.styles[which] = b
         self.font_label = Elided("muted", Qt.TextElideMode.ElideMiddle, 70)
         self.align = QToolButton()
+        self.align.setIconSize(QSize(20, 20))
         self.align.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-        self.align.setToolTip("What stays in place when the line gets longer or shorter "
-                              "(Alt+Down)")
         menu, group = QMenu(self.align), QActionGroup(self)
         self.choices = {}
         for key, name in (("auto", "Automatic"), *STAYS.items()):
@@ -109,11 +107,22 @@ class LineBar(QFrame):
             a.triggered.connect(lambda _, key=key: view.set_align(key))
             self.choices[key] = a
         opens(self.align, menu)
+        self.row_btn = QToolButton()
+        self.row_btn.setText("Row")
+        self.row_btn.setAccessibleName("Row")
+        self.row_btn.setProperty("icon_name", "row")
+        self.row_btn.setIcon(theme.icon("row"))
+        self.row_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.row_btn.setToolTip("Add or delete a row, or move this text")
+        rows = QMenu(self.row_btn)
+        rows.aboutToShow.connect(lambda: (rows.clear(), view._row_actions(rows)))
+        opens(self.row_btn, rows)
         self.fit = label("", "muted")
-        self.done = button("Done", "primary", tip="Keep this change (Enter)", slot=view.finish)
-        self.cancel = tool("close", "Cancel", "Put the line back (Esc)", view.cancel)
-        v.addLayout(row(*self.styles.values(), self.font_label, None, self.fit, self.align,
-                        self.done, self.cancel, spacing=6))
+        self.done = button("Done", "primary", tip="Keep this change (Enter). Esc puts the line back.",
+                           slot=view.finish)
+        self.ways = Ways(view)
+        v.addLayout(row(*self.styles.values(), self.font_label, self.fit, None, self.ways, self.align,
+                        self.row_btn, self.done, spacing=6))
         self.message = Message(margin=7)
         self.flow = button("Move extra words down", icon="wrap", slot=view.flow,
                            tip="Uses the lines this paragraph already has (Ctrl+Enter)")
@@ -123,37 +132,43 @@ class LineBar(QFrame):
         under.addWidget(self.flow)
         v.addLayout(under)
         self.flow.hide()
-        for b in (*self.styles.values(), self.align, self.done, self.cancel, self.flow):
+        for b in (*self.styles.values(), self.row_btn, self.align, self.done, self.flow):
             b.setFocusPolicy(Qt.FocusPolicy.NoFocus)        # typing goes on after a click
-        self.setCursor(Qt.CursorShape.ArrowCursor)
-        self.fits = False           # whether there is a column width to compare the line with
-        self.hide()
+        self.tight = False          # whether the line takes up nearly all the room it has
 
-    def put(self, line_box, area):
-        w = min(600, area.width() - 24)
-        self.fit.setVisible(w > 480 and self.fits)
-        self.layout().activate()
-        self.setFixedWidth(w)
-        # Only wrapped text depends on the width. Without any, Qt answers 1 here.
-        h = self.layout().totalHeightForWidth(w)
-        h = h if h > 1 else self.minimumSizeHint().height()
-        # Judged with room for a message, so that one coming up does not send it to the top.
-        need = max(h, 96) + 20
-        under, over = area.height() - need - line_box.bottom(), line_box.top() - need
-        above = under < 3 * min(line_box.height(), 40) and over > under   # and the next lines show
-        self.setGeometry((area.width() - w) // 2, 12 if above else area.height() - h - 12, w, h)
+    def fit_in(self, wide: int):
+        self.fit.setVisible(self.tight)     # one of the two: the font, or how little room is left
+        self.font_label.hide()
+        self.font_label.setVisible(not self.tight and wide - self.needs() > 76)
+        self.row_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly if wide > 540
+                                        else Qt.ToolButtonStyle.ToolButtonIconOnly)
 
 
-class EditView(QWidget):
+class Foot(QWidget):
+    """What the window shows at its bottom edge. A key that nothing there needs is for the screen."""
+
+    def __init__(self, view):
+        super().__init__()
+        self.view = view
+
+    def keyPressEvent(self, e):
+        self.view.keyPressEvent(e)
+
+    def keyReleaseEvent(self, e):
+        self.view.keyReleaseEvent(e)
+
+
+class EditView(Arranging, QWidget):
     changed = Signal()
     status = Signal(str, str)       # text, role
     metadataWanted = Signal()
     settled = Signal()              # no line is being edited any more
 
-    def __init__(self):
+    def __init__(self, prefs: Preferences | None = None):
         super().__init__()
-        self.doc = None
+        self.doc, self.prefs = None, prefs or Preferences()
         self.pending = False
+        self.wrong = ""                 # why the typed text cannot be written
         self.canvas = Canvas()
         self.field = self.canvas.field      # typing goes into the page itself
         self.thumbs = QListWidget(objectName="thumbs")
@@ -179,6 +194,7 @@ class EditView(QWidget):
         lay.addWidget(self._panel())
         self.bar = LineBar(self.canvas.viewport(), self)
         self.message = self.bar.message
+        self._start_arranging()
 
         self.timer = QTimer(self, singleShot=True, interval=0, timeout=self._preview)
         self.find_wait = QTimer(self, singleShot=True, interval=160, timeout=self._find_begin)
@@ -234,9 +250,9 @@ class EditView(QWidget):
                            ("Shift+F3", lambda: self.find_next(-1)),
                            ("Ctrl+G", self.focus_page),
                            ("Ctrl+B", lambda: self.style_text("bold")),
-                           ("Ctrl+I", lambda: self.style_text("italic"))):
-            QShortcut(QKeySequence(keys), self, slot,
-                      context=Qt.ShortcutContext.WidgetWithChildrenShortcut)
+                           ("Ctrl+I", lambda: self.style_text("italic")),
+                           *self._arranging_keys()):
+            QShortcut(QKeySequence(keys), self, slot)      # not while another screen is shown
 
     def _panel(self) -> QWidget:
         side = QWidget(objectName="side")
@@ -309,6 +325,7 @@ class EditView(QWidget):
         self.changes_title = label("Changes", "heading")
         self.back_btn = button("Take back", tip="Undo only this change and keep the others (Delete)",
                                slot=self.take_back)
+        keep_room(self.back_btn)
         v.addLayout(row(self.changes_title, None, self.back_btn))
         self.hint = label("", "muted", True)
         v.addWidget(self.hint)
@@ -323,8 +340,7 @@ class EditView(QWidget):
         self.changes.itemActivated.connect(self._go_to_change)
         self.changes.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
         self.changes.itemSelectionChanged.connect(self._can_take_back)
-        QShortcut(QKeySequence("Del"), self.changes, self.take_back,
-                  context=Qt.ShortcutContext.WidgetShortcut)
+        only_here("Del", self.changes, self.take_back)
         v.addWidget(self.changes, 1)
         self.changes_message = Message()
         v.addWidget(self.changes_message)
@@ -342,9 +358,10 @@ class EditView(QWidget):
             self.zoom_menu.addAction(f"{n}%", lambda n=n: c.set_zoom(n / 100))
         self.zoom_btn.setMenu(self.zoom_menu)
         c.zoomChanged.connect(lambda z: self.zoom_btn.setText(f"{z * 100:.0f}%"))
-        foot = QWidget(objectName="foot")
-        fl = QHBoxLayout(foot)
-        fl.setContentsMargins(10, 6, 6, 6)
+        # The window shows these at its bottom edge while this screen is open.
+        self.foot = Foot(self)
+        fl = QHBoxLayout(self.foot)
+        fl.setContentsMargins(0, 0, 0, 0)
         fl.setSpacing(2)
         self.page_box = QLineEdit()
         self.page_box.setAccessibleName("Go to page")
@@ -357,29 +374,31 @@ class EditView(QWidget):
         self.old_btn = tool("eye", "Show the original", "Hold to see the original page (hold F8)")
         self.old_btn.pressed.connect(lambda: c.show_original(True))
         self.old_btn.released.connect(lambda: c.show_original(False))
+        fl.addWidget(self.old_btn)
         fl.addWidget(self.page_box)
         fl.addWidget(self.page_label)
-        fl.addStretch(1)
-        fl.addWidget(self.old_btn)
+        fl.addSpacing(10)
         fl.addWidget(tool("minus", "Zoom out", "Zoom out (Ctrl+-)",
                           lambda: c.set_zoom(c.zoom / 1.2)))
         fl.addWidget(self.zoom_btn)
         fl.addWidget(tool("plus", "Zoom in", "Zoom in (Ctrl++)", lambda: c.set_zoom(c.zoom * 1.2)))
         fl.addWidget(tool("fit", "Fit page width", "Fit page width (Ctrl+0)",
                           lambda: c.set_zoom(None)))
-        outer.addWidget(foot)
         return side
 
     # -- document
 
     def set_document(self, doc):
         self.dismiss()
+        self.canvas.picker.clear()
         self.alone = set()
         self.doc, self.pending = doc, False
         for t in (self.timer, self.find_timer, self.find_wait, self.check_timer):
             t.stop()
         self.unchecked = self.checking = self.last = self.at = None
         self._deselect()
+        self.canvas.picker.on = not doc.locked
+        self._start_zoom()
         self.canvas.set_document(doc)
         self.prepared, self.plain, self.clashes = set(), {}, {}
         QTimer.singleShot(300, lambda: self._prepare(0) if self.doc is doc else None)
@@ -389,6 +408,8 @@ class EditView(QWidget):
         self._find_changed()
         self.page_label.setText(f"of {doc.page_count}")
         self.page_label.setMinimumWidth(self.page_label.sizeHint().width())
+        for w in (self.page_box, self.page_label):
+            w.setVisible(doc.page_count > 1)
         self.page_box.setValidator(QIntValidator(1, doc.page_count, self.page_box))
         signed = doc.signatures()
         if doc.locked:
@@ -405,16 +426,18 @@ class EditView(QWidget):
         first = [doc.page_text(i) for i in range(min(doc.page_count, 3))]
         scan = any(map(doc.pictured, range(len(first))))
         empty = not any(len(p.lines) > len(doc.pictured(i)) for i, p in enumerate(first))
-        problem = empty and next((p.problem for p in first if p.problem), "")
+        problem = empty and (next((p.problem for p in first if p.problem), "") or any(
+            p.lost for p in first) and "Its font is missing from the file.")
         self.hint.setText(
             "This file can be read and searched, but not changed." if doc.locked else
             f"The text on these pages cannot be edited. {problem}" if problem else
             "These pages are pictures, probably scans. You can search their text, but this version "
             "cannot change it. Metadata can be edited." if empty and scan else
-            "No text was found on these pages. They are probably scanned images, which this "
-            "version cannot edit. Metadata can be edited." if empty else
-            "Click any text on the page and type. It keeps its font, size, colour and place. "
-            "Every change is listed here.")
+            "No text was found on these pages. They are probably scans, and this version cannot "
+            "change the text in a picture. The pictures and the metadata can be changed."
+            if empty and any(objects.pictures_on(doc, i) for i in range(len(first))) else
+            "These pages have no text. Metadata can be edited." if empty else
+            "Click any text, line, box or picture on the page to change it. Your changes are listed here.")
         self._page_changed(0)
         self._list_changes()
 
@@ -422,10 +445,32 @@ class EditView(QWidget):
         super().resizeEvent(e)
         self._room()
 
+    def follow(self, name: str = ""):
+        """Do as the settings say, after one of them or any may have changed."""
+        p, picker = self.prefs, self.canvas.picker
+        picker.step, picker.lines_up = p.step(), p.on("guides")
+        if name in ("", "previews"):
+            self._room()
+        if name == "units" and picker.things:
+            self._show_things()
+
+    def _start_zoom(self):
+        """The zoom for the next document. The last one is what is set now, or what another day was."""
+        want, c = self.prefs["zoom"], self.canvas
+        if want == "last" and c.view:
+            return
+        if want == "last" and self.prefs.store:
+            want = str(self.prefs.store.value("zoom", "width"))
+        try:
+            c.begin_with(str(float(want) / 100) if want == "100" else want)
+        except ValueError:
+            c.begin_with("width")
+
     def _room(self):
         """The page comes first: in a narrow window the thumbnails give way."""
         wide = self.width() > 1000
-        self.thumbs.setVisible(wide and bool(self.doc) and self.doc.page_count > 1)
+        self.thumbs.setVisible(wide and self.prefs.on("previews") and bool(self.doc)
+                               and self.doc.page_count > 1)
         self.side.setFixedWidth(312 if wide else 288)
         # In a low window a list of matches needs the height; the changes come back after it.
         self.ledger.setVisible(self.height() > 560 or not self.finder.isVisibleTo(self)
@@ -446,6 +491,9 @@ class EditView(QWidget):
         self.canvas.reload()
         for b, v in zip(bars, at):
             b.setValue(v)
+        self._select_again()
+        self._offered()                 # one that is undone cannot be made in another way
+        self._show_things()
         self.plain.clear()
         self.find_message.say()         # it was about the document as it was
         self._find_again()
@@ -552,6 +600,8 @@ class EditView(QWidget):
     def keyPressEvent(self, e):
         if e.key() == Qt.Key.Key_F8:
             self.canvas.show_original(True)
+        elif e.key() == Qt.Key.Key_Escape and self.offer:
+            self.end_offer()
         else:
             super().keyPressEvent(e)
 
@@ -634,6 +684,9 @@ class EditView(QWidget):
         said = "No line is selected. Click a line, or press Enter to go to one."
         if self.canvas.active:
             said = "Finish the marked line first: click it to go on, or press Esc to put it back."
+        elif self.canvas.picker.things:
+            said = "Press Enter to edit this text." if self.canvas.picker.text else \
+                "Click some text to type."
         elif not self.canvas.in_rows(self.canvas.current):
             said = self._nothing_here()
         self.status.emit(said, "hint")
@@ -651,8 +704,9 @@ class EditView(QWidget):
                                lambda which=which: self.style_text(which))
             a.setCheckable(True)
             a.setChecked(b.isChecked())
-        menu.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-        menu.popup(at)
+        menu.addSeparator()
+        self._row_actions(menu)
+        self._pop(menu, at)
 
     def _drag(self, at):
         self.field.pick(self.canvas.anchor, at)
@@ -668,12 +722,19 @@ class EditView(QWidget):
             return
         text = self.doc.page_text(page)
         line = text.lines[index]
+        self.offer = None               # whoever goes on with something else is content with it
+        self.bar.ways.show_for(None)
         self.field.setText(line.text)
         self._prepare(page)
         self.last = page, line
         faces = {(ch.op.font.typeface, round(ch.op.height, 1)) for ch in line.chars
                  if ch.op and not ch.text.isspace()}
         op = line.main
+        found = self._row_of(None, index, page)
+        what = "Row" if found and rows.name(found) == "row" else "Line"
+        self.bar.row_btn.setText(what)
+        self.bar.row_btn.setAccessibleName(what)
+        self.bar.row_btn.setToolTip(f"Add or delete a {what.lower()}, or move this text")
         self.bar.font_label.setText(
             f"{op.font.typeface}, {round(op.height, 1):g} pt" if len(faces) < 2 else
             "Mixed fonts")
@@ -874,18 +935,34 @@ class EditView(QWidget):
 
     def _show_align(self):
         self.bar.choices[self.align].setChecked(True)
-        self.bar.align.setText(STAYS[self.auto if self.align == "auto" else self.align])
+        way, b = self.auto if self.align == "auto" else self.align, self.bar.align
+        b.setProperty("icon_name", f"stays_{way}")
+        b.setIcon(theme.icon(f"stays_{way}"))
+        b.setAccessibleName(STAYS[way])
+        b.setToolTip(f"{STAYS[way]} when the line gets longer or shorter. Choose what stays (Alt+Down)")
 
     def _show_fit(self, line):
         """How much of the column's width the line takes, when other lines show that width."""
         page, index = self.canvas.active or (self.last[0], line.index)
-        found = flow.fit(self.doc.page_text(page).lines, line, index)
-        self.bar.fits = bool(found)
+        lines = self.doc.page_text(page).lines
+        found, cell = flow.fit(lines, line, index), rows.cell(self.doc, page, lines[index])
+        if cell and len(flow.paragraph(lines, index)[0]) < 2:
+            used, room = line.x1 - line.x0, cell[1] - cell[0]
+            percent = round(100 * used / room)
+            self.bar.tight = percent >= TIGHT
+            self.bar.fit.setText(f"Cell {percent}% full")
+            self.bar.fit.setToolTip(f"The text takes up {percent}% of the width between the lines "
+                                    "beside it")
+            return
+        self.bar.tight = False
         if found:
             used, room, _ = found
             percent = round(100 * used / room) if room > 0 else 100
+            self.bar.tight = percent >= TIGHT
             self.bar.fit.setText(f"Line {percent}% full")
-            self.bar.fit.setToolTip(f"The line takes up {percent}% of the width of its paragraph")
+            of = "its paragraph" if len(flow.paragraph(lines, index)[0]) > 1 else \
+                "the widest line above or below it"
+            self.bar.fit.setToolTip(f"The line takes up {percent}% of the width of {of}")
 
     def _original(self) -> str:
         page, index = self.canvas.active
@@ -893,7 +970,7 @@ class EditView(QWidget):
 
     def _say(self, text="", role="muted"):
         """What needs attention goes next to the line, everything else to the status bar."""
-        urgent = role in ("warn", "error")
+        urgent, self.wrong = role in ("warn", "error"), text if role == "error" else ""
         self.message.say(text if urgent else "", role)
         if text and not urgent:
             self.status.emit(text, role)
@@ -902,6 +979,12 @@ class EditView(QWidget):
         self._place_bar()
 
     def _place_bar(self):
+        picker, view = self.canvas.picker, self.canvas.viewport().rect()
+        gone = not self.canvas.active and self._offered() and self.offer.what == "remove_row"
+        self.things_bar.setVisible(bool((picker.things or gone) and not picker.dragging))
+        if self.things_bar.isVisibleTo(self.canvas.viewport()):
+            self.things_bar.put(picker.area(), view)
+            self.things_bar.raise_()
         if not self.canvas.active:
             self.bar.hide()
             return
@@ -917,7 +1000,7 @@ class EditView(QWidget):
         else:
             self.canvas.set_draft(self.field.text(), *self._without(exc))
             self._caret()
-            self.bar.fits = False       # what it showed was the width of the text before
+            self.bar.tight = False      # what it showed was the width of the text before
             self._say(str(exc), "error")
         self.field.setFocus()
 
@@ -993,6 +1076,7 @@ class EditView(QWidget):
 
     def finish(self) -> bool:
         """Keep the current edit. Returns False if it cannot be made."""
+        self.canvas.picker.settle()
         if not self.canvas.active:
             return True
         # What is on screen can stand in for the saved page only if it shows the latest typing.
@@ -1098,11 +1182,9 @@ class EditView(QWidget):
             yield
             outside += (yield from difference_steps(old[p], self.canvas.page(p), b, 1.5))[0]
         yield
-        wrong = misplaced(now, self.doc.page_text(page).lines, boxes) \
-            if self.doc.state is state else []
+        wrong = moved_wrongly(now, self.doc.page_text(page).lines, boxes, old[page], lines) \
+            if self.doc.state is state else None
         self.unchecked = self.checking = None
-        if wrong and misplaced(old[page], lines, boxes):
-            wrong = []              # it was like that before, so this cannot be judged
         old.close()
         if wrong:
             self.doc.undo()
@@ -1123,17 +1205,24 @@ class EditView(QWidget):
     # -- the list of changes
 
     def _list_changes(self):
-        """One entry per line of the page, however often it was edited, and per metadata change."""
+        """One entry per line of the page, however often it was edited, and per other change."""
         by_place, newest = {}, None
         for i, s in enumerate(self.doc.steps):
-            newest = by_place.setdefault(s.place or i, [])
+            # What was moved, copied or added stays a change of its own: the next one builds on it.
+            newest = by_place.setdefault(s.place if s.place and s.kind != "object" else i, [])
             newest.append(s)
         # A line that reads and looks as it did at first is no change any more.
         groups = [g for g in by_place.values() if any(s.kind != "text" for s in g)
                   or g[0].before != g[-1].after]
-        # In the order of the pages, as they are read; metadata comes last.
-        groups.sort(key=lambda g: (g[0].page is None, g[0].page or 0,
-                                   *((p[1], -p[2], p[3]) if (p := g[0].place) else (0, 0, 0))))
+        # In the order of the pages, as they are read; metadata comes last. The text of a line that
+        # was added comes right after that change, not where the line was that it was made from.
+        added = {s.again.keywords["mark"]: s.place for s in self.doc.steps if s.kind == "object"}
+
+        def height(s):
+            p = s.place or (0, 0, 0, 0)
+            new = [added[m] for m in p[4:] if m in added] if s.kind != "object" else []
+            return p[1], 0.01 - new[-1][2] if new else -p[2], p[3]
+        groups.sort(key=lambda g: (g[0].page is None, g[0].page or 0, *height(g[0])))
         self.groups = groups
         self.newest = None
         self.changes.clear()
@@ -1158,7 +1247,7 @@ class EditView(QWidget):
         self.changes_title.setText(f"Changes ({n})" if n else "Changes")
         self.hint.setVisible(not n)
         self.changes.setVisible(bool(n))
-        self.back_btn.setVisible(bool(n))
+        self.old_btn.setVisible(bool(n))        # or it looks the same
         self._can_take_back()
         self._show_newest()
 
@@ -1201,6 +1290,10 @@ class EditView(QWidget):
         elif g[0].kind == "style":
             body, said = escape(g[0].after), f"{where}: {styles}, {g[0].after}"
             where += f", {styles.lower()}"
+        elif g[0].kind == "object":
+            body, what = escape(g[0].label), shorten(g[0].after, 60)
+            said = f"{where}: {body}" + (f", {what}" if what else "")
+            body += f' <span class="muted">{escape(what)}</span>' if what else ""
         else:
             body = marked(g[0].before, g[0].after) if g[0].before != g[0].after else ""
             said = f"{where}: {g[0].after}"
@@ -1217,12 +1310,11 @@ class EditView(QWidget):
 
     def _can_take_back(self):
         n = len(self._chosen())
-        self.back_btn.setEnabled(n > 0)
+        self.back_btn.setVisible(n > 0)
         self.back_btn.setText(f"Take back {n:,}" if n > 1 else "Take back")
         self.back_btn.setToolTip(
             "Undo these changes and keep the others (Delete)" if n > 1 else
-            "Undo only this change and keep the others (Delete)" if n else
-            "Select a change in the list first. Ctrl or Shift selects more than one.")
+            "Undo only this change and keep the others (Delete)")
 
     def _go_to_change(self, _=None):
         rows = self._chosen()
@@ -1239,13 +1331,18 @@ class EditView(QWidget):
     def show_step(self, step):
         """Go to the line that a change was made in and mark it for a moment."""
         index = self.doc.locate(step)
-        if index is None:
+        if step.kind == "object" and step.place:
+            # A thing that was moved is marked where it is, unless the move was just undone.
+            there = step.place[6:] and any(s is step for s in self.doc.steps)
+            self.canvas.point_at(step.page, step.place[6:] if there else step.place[:6])
+        elif index is None:
             self.canvas.go_to(step.page)
         else:
             self.canvas.point_out(step.page, index)
 
     def take_back(self):
         """Remove the selected changes and keep all the others."""
+        self.canvas.picker.settle()
         if not (rows := self._chosen()):
             return
         steps = [s for i in rows for s in self.groups[i]]
@@ -1270,6 +1367,7 @@ class EditView(QWidget):
     # -- find and replace
 
     def focus_find(self):
+        self.canvas.picker.settle()
         if self.canvas.active and self.field.hasSelectedText():
             self.find_field.setText(self.field.selectedText())
         self.find_field.setFocus()
@@ -1433,6 +1531,7 @@ class EditView(QWidget):
                 return
             if page in self.hits:
                 self.jump, self.at = False, self.hits[page][0]
+                self.canvas.picker.clear()      # what is done next is meant for the match
                 self.canvas.point_out(page, self.at.line, self.at.start, self.at.end, False)
                 return
 
@@ -1515,6 +1614,7 @@ class EditView(QWidget):
         """Go to a match without starting to edit it."""
         if self.canvas.active and not self.finish():
             return
+        self.canvas.picker.put_down()
         self._find_now()
         if hit in self.hits.get(hit.page, ()):
             self.at = hit
@@ -1569,6 +1669,7 @@ class EditView(QWidget):
             return
         focus = self.with_field.hasFocus()
         self._kept(page, self.doc.state.touched.get(page, [])[seen:], "that text", lines)
+        self.canvas.picker.renew()
         self.hits[page] = self.doc.find_on(page, self.find_field.text(), self.case.isChecked())
         if not self.hits[page]:
             del self.hits[page]

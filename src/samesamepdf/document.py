@@ -4,12 +4,15 @@ from __future__ import annotations
 import gc
 import hashlib
 import io
+import math
 import os
 import re
 import tempfile
 import time
 import zlib
+from bisect import bisect_left
 from collections import Counter, OrderedDict
+from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from functools import cached_property, partial
@@ -18,7 +21,7 @@ from pathlib import Path
 import pikepdf
 import pypdfium2 as pdfium
 
-from . import drawn, edit, flow, rawpdf, render
+from . import arrange, drawn, edit, flow, follow, pictures, rawpdf, render, rows, tags, uses
 from .content import Interpreter, PageText
 from .edit import EditError
 from .fonts import FontCache, find_installed
@@ -31,6 +34,7 @@ from .rawpdf import (
     patch_dict,
     skip_ws,
     splice,
+    take,
     write_in_place,
     write_incremental,
 )
@@ -46,6 +50,9 @@ class _Stopped(Exception):
 
 
 MOST_PAGES = 48     # pages that are kept taken apart; a full one takes a megabyte or more
+_ARRANGE = {"move": arrange.move, "copy": arrange.copy, "remove": arrange.remove,
+            "resize": arrange.resize, "add_row": rows.add_row, "remove_row": rows.remove_row,
+            "replace_picture": pictures.replace}
 CLASHES = 3             # answers of helpers that were out of date before they are asked anew
 OFF_PAGE = "Part of this line would be cut off, as you can see on the page. Shorten the text."
 
@@ -70,7 +77,7 @@ class Match:
 @dataclass(frozen=True)
 class Step:
     """One change the user made, for the list of changes and for taking it back alone."""
-    kind: str               # text, style or metadata
+    kind: str               # text, style, metadata, or object for what is drawn
     label: str
     again: object = None    # does the change again on a document it is not in
     page: int | None = None
@@ -99,6 +106,15 @@ def _match_again(doc, spots, hit, new):
     doc.replace_match(replace(hit, line=i, next_line=j), new)
 
 
+def _arrange_again(doc, page, what, args, mark=0):
+    doc.arrange(what, page, mark, **args)
+
+
+def _said(step: Step) -> dict:
+    """What a step on drawn things does, and with what."""
+    return getattr(step.again, "keywords", {}) if step.kind == "object" else {}
+
+
 def _typed(page: int, place: tuple, old: str, new: str, align: str, loose=False, **exact) -> Step:
     """The step of replacing one line's text."""
     return Step("text", "Text", partial(_type_again, page=page, place=place, old=old, new=new,
@@ -113,6 +129,9 @@ class Words:
     after: dict             # line -> the one that continues it or None, where it was asked for
     streams: frozenset      # the content it was read from
     problem: str = ""       # why there is no text, see PageText
+
+
+BUILDS_ON = "A later change builds on this one. Take that one back first."
 
 
 def to_say(notes) -> list[str]:
@@ -224,6 +243,11 @@ class Snapshot:
     label: str = ""
     dates_set: bool = False     # the user chose the modified date themselves
     steps: tuple = ()
+    # page -> its lines after something on it was moved, which is what later edits start from,
+    # and the changes that the file had then
+    arranged: dict = field(default_factory=dict)
+    # (page, box of a picture) -> the frame it was fitted into, for the next one put there
+    frames: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -244,7 +268,7 @@ class Document:
         except pikepdf.PasswordError as exc:
             raise ReadOnly("This PDF needs a password to open. Password-protected files are not "
                            "supported yet.") from exc
-        except pikepdf.PdfError as exc:
+        except (pikepdf.PdfError, UnicodeDecodeError) as exc:   # a message that quotes the file
             raise DamagedPdf("This file is not a readable PDF.") from exc
         self.locked = ("This PDF is encrypted, so it opens for viewing only."
                        if probe.is_encrypted else "")
@@ -258,6 +282,9 @@ class Document:
                 probe.save(out, static_id=False, fix_metadata_version=False)
                 data = out.getvalue()
                 self.raw = RawFile(data)
+                if "/ID" not in probe.trailer:      # QPDF always writes one
+                    data = write_in_place(self.raw, Changes(trailer={b"/ID": None}))
+                    self.raw = RawFile(data)
                 self.repaired = True
         self.base = data
         self.undo_stack: list[Snapshot] = []
@@ -267,6 +294,7 @@ class Document:
         self.saved_meta = None      # metadata of the file as it was last saved
         self.saved_as = None        # how it was saved, and its contents
         self.stamped = None         # the modified date that saving has given the file
+        self._facts: dict = {}      # unit of length -> pages, size and the like, once somebody asks
         self._opened = _Recent()    # lines of the pages as they were opened
         self._base = None           # the file as it was opened, when self.pdf has moved on
         # The open file with the changes it includes, and what has replaced its content since.
@@ -297,7 +325,7 @@ class Document:
         try:
             if self.seen is None or _stamp(self.path) == self.seen:
                 return False
-            return self.path.read_bytes() != (self.saved_as[1] if self.saved_as else self.base)
+            return self.path.read_bytes() != self.stored
         except OSError:
             return False            # it is gone, and saving puts it back
 
@@ -335,7 +363,7 @@ class Document:
         moved: what is not as it was when this was last worked out.
         """
         now, out = self.state.changes, {}
-        if now.trailer != self._has.trailer:
+        if now.trailer != self._has.trailer or now.version != self._has.version:
             return None
         for num in differ(self._has, now):
             if num in self._swap and num not in moved:
@@ -396,15 +424,50 @@ class Document:
 
     def elsewhere(self, since: Snapshot, page: int) -> str:
         """Where else what was done on a page since then shows, or nothing if nowhere."""
-        nums = differ(since.changes, self.state.changes)
-        pages = {p for n in nums for p in self.drawn_by.get(n, ())} - {page}
-        return " ".join(edit.elsewhere(sorted(pages), any(map(self._in_form, nums))))
+        return " ".join(edit.elsewhere(self.others(differ(since.changes, self.state.changes), page)))
+
+    @cached_property
+    def drawing(self) -> uses.Drawing:
+        """What the pages drew when the file was opened. An edit can only draw it again there."""
+        return uses.Drawing(self._original())
+
+    def others(self, changed, page: int) -> Iterator[int]:
+        """The other pages that draw some of this content too, so that an edit of it shows there."""
+        shared = {n for n in changed if len(self.drawn_by.get(n, ())) > 1 or self._in_form(n)}
+        return (p for p in range(self.page_count if shared else 0) if p != page
+                and not shared.isdisjoint(self.drawing.may(p))
+                and not shared.isdisjoint(self.drawing.on(p)))
+
+    def reaches_whole(self, page: int, changed):
+        """Refuse a change of content that would reach another page only in part.
+
+        A block that many pages draw can stand above what only this page has.
+        """
+        if len(changed) > 1:
+            for p in self.others(changed, page):
+                if not self.drawing.on(p).issuperset(changed):
+                    raise EditError(f"Page {p + 1} draws a part of this as well and would come out "
+                                    "wrong, so nothing was changed.")
 
     @property
     def modified(self) -> bool:
         """Whether the file differs from the saved one; taking everything back makes them alike."""
         now, saved = self.state, self.saved_state
         return now is not saved and (now.changes != saved.changes or now.dates_set != saved.dates_set)
+
+    def visible(self, index: int) -> tuple:
+        """The part of a page that viewers show."""
+        return visible(self.pdf.pages[index])
+
+    def known_text(self, index: int) -> PageText | None:
+        """The text of a page if it was read already."""
+        return self._text.get(index)
+
+    def _original(self) -> pikepdf.Pdf:
+        """The file as it was opened."""
+        if self._base is None:
+            self._base = pikepdf.open(io.BytesIO(self.base)) if self._has else self.pdf
+        return self._base
 
     def page_text(self, index: int) -> PageText:
         if index not in self._text:
@@ -413,15 +476,16 @@ class Document:
             if self.state.changes.objects.keys().isdisjoint(text.ops):
                 self._opened[index] = text.lines
             elif index not in self._opened:
-                if self._base is None:
-                    self._base = pikepdf.open(io.BytesIO(self.base)) if self._has else self.pdf
                 fonts = FontCache()
-                fonts.source = self._base
-                self._opened[index] = Interpreter(fonts).page(self._base.pages[index]).lines
-            text.first = self._opened[index]
-            text.box = _visible(self.pdf.pages[index])
+                fonts.source = self._original()
+                self._opened[index] = Interpreter(fonts).page(self._original().pages[index]).lines
+            moved = self.state.arranged.get(index)
+            text.first = moved[0] if moved else self._opened[index]
+            text.box = visible(self.pdf.pages[index])
             text.number = index
             tags = Tags(self.pdf, self.pdf.pages[index])
+            tags.drawn = partial(follow._shapes, self, text)
+            tags.filled = partial(follow.filled, self, text)
             for line in text.lines:
                 line.tags = tags
             self._text[index] = text
@@ -450,6 +514,11 @@ class Document:
             return self._swap[num]
         return self.pdf.get_object(num, self.gen(num)).read_bytes()
 
+    def content(self, stream, most: int) -> bytes:
+        """What a stream of the open file holds after all changes, or TooLarge."""
+        num = stream.objgen[0]
+        return self._swap[num] if num in self._swap else take(stream, most)
+
     def gen(self, num: int) -> int:
         e = self.raw.entries.get(num)
         return e[2] if e and e[0] == "n" else 0
@@ -471,15 +540,15 @@ class Document:
             raise ReadOnly(self.locked)
 
     def commit(self, label: str, objects=None, trailer=None, touched=None, dates_set=False,
-               steps=()):
+               steps=(), version: str | None = None):
         self._require_editable()
         boxes = {k: list(v) for k, v in self.state.touched.items()}
         for page, bs in (touched or {}).items():
             boxes.setdefault(page, []).extend(bs)
         old = self.state
         view = self._view()
-        self.state = Snapshot(old.changes.with_(objects, trailer), boxes, label,
-                              old.dates_set or dates_set, (*old.steps, *steps))
+        self.state = Snapshot(old.changes.with_(objects, trailer, version), boxes, label,
+                              old.dates_set or dates_set, (*old.steps, *steps), old.arranged, old.frames)
         try:
             self._refresh()
         except Exception:
@@ -520,6 +589,7 @@ class Document:
         """
         self._require_editable()
         start, view, n_undo = self.state, self._view(), len(self.undo_stack)
+        redo = list(self.redo_stack)
         back = None if exact or loose else self._typed_back(page, line_index, new)
         if back:
             return back
@@ -536,6 +606,7 @@ class Document:
                         steps=[_typed(page, first, line.text, new, align, loose, **exact)])
         except Exception:
             del self.undo_stack[n_undo:]
+            self.redo_stack = redo
             self._restore(view)
             raise
         result.notes[:0] = note
@@ -573,14 +644,18 @@ class Document:
     def _place(self, page: int, index: int) -> tuple:
         """What identifies a line however often it was edited: where it was at first."""
         pt = self.page_text(page)
-        line, _ = edit.first_form(pt.lines[index], pt)
+        line = pt.lines[index]
+        if not line.place:
+            line, _ = edit.first_form(line, pt)
+        if line.place:
+            return line.place
         return page, round(line.angle, 2), round(line.base, 1), round(line.x0, 1)
 
     def _find(self, page: int, place: tuple, text: str) -> int:
-        for line in self.page_text(page).lines:
-            if line.text == text and self._place(page, line.index) == place:
+        for line in self.page_text(page).saying(text):
+            if self._place(page, line.index) == place:
                 return line.index
-        raise edit.EditError("A later change builds on this one. Take that one back first.")
+        raise edit.EditError(BUILDS_ON)
 
     @property
     def steps(self) -> tuple:
@@ -611,6 +686,14 @@ class Document:
         self._require_editable()
         gone = {id(s) for s in steps}
         kept = [s for s in self.state.steps if id(s) not in gone]
+        moved = set()               # pages on which what is drawn would stand in other places
+        for s in self.state.steps:
+            how = _said(s)
+            if id(s) in gone and how.get("what", "").endswith("_row"):
+                moved.add(s.page)
+            elif id(s) not in gone and s.page in moved and (
+                    how.get("args", {}).get("key") or how.get("args", {}).get("keys")):
+                raise EditError(BUILDS_ON)
         old, view = self.state, self._view()
         undo, redo = self._history()
         try:
@@ -629,6 +712,8 @@ class Document:
                         continue
                     together.write()
                 s.again(self)
+                if _said(s).get("what") == "add_row" and self.steps[-1].after != s.after:
+                    raise EditError(BUILDS_ON)      # the new row would say something else
             if together:
                 together.write()
         except Exception:
@@ -646,10 +731,13 @@ class Document:
             return None
         boxes = list(self.state.touched.get(page, []))
         line = self.page_text(page).lines[index]
+        was, own = self.steps, {id(s) for s in mine}
         try:
             self.take_back(mine)
         except edit.EditError:
             return None
+        # Whoever holds one of the other steps can go on using it.
+        self.state = replace(self.state, steps=tuple(s for s in was if id(s) not in own))
         return edit.EditResult({}, boxes, "left", [], line)
 
     def one_step(self, since: Snapshot, step: Step):
@@ -704,6 +792,114 @@ class Document:
             return (f"{what} from another version of the font. {n} letters that could be compared "
                     "are the same in both.")
         return f"{what} from the same version of the font."
+
+    def arrange(self, what: str, page: int, mark: int = 0, **args) -> arrange.Plan:
+        """Move, copy, resize or remove what is drawn on a page, or swap a picture.
+
+        what: a function of the module arrange, rows or pictures. One undo step. Raises EditError
+        without changing anything, also if the page turns out other than it was meant to be.
+        mark: tells the lines that this makes from others; the same when it is done again.
+        """
+        self._require_editable()
+        mark = mark or 1 + max((_said(s).get("mark", 0) for s in self.steps), default=0)
+        first, view = self.state, self._view()
+        undo, redo = self._history()
+        try:
+            plan = self._arranged(what, page, mark, args)
+            if not plan.objects:
+                return plan
+            why, instead = plan.trouble or arrange.wrong(self, page, plan), plan.instead
+            if why in (arrange.CUT, arrange.SHOWN) and what == "move" and args.get("lines"):
+                instead = {"redraw": True}
+            if why and instead:
+                self._restore(view)
+                plan = self._arranged(what, page, mark, {**args, **instead}, args)
+                plan.uneven = rows.UNEVEN if "plain" in instead else ""
+                why = plan.trouble or arrange.wrong(self, page, plan)
+            if why:
+                raise EditError(f"This cannot be changed safely here. {why}")
+            self._remember(page, plan.places)
+            self.state = replace(self.state, frames=pictures.framed(self.state.frames, page, plan,
+                                                                    what, args))
+        except Exception as exc:
+            self.undo_stack, self.redo_stack = undo, redo
+            self._restore(view)
+            if isinstance(exc, RecursionError):
+                raise EditError("The drawings on this page are nested too deeply to be "
+                                "changed.") from exc
+            raise
+        self.undo_stack, self.redo_stack = [*undo, first], []
+        return plan
+
+    def _arranged(self, what: str, page: int, mark: int, how: dict, args: dict | None = None):
+        """Make a change of arrange(). It is listed with the arguments that it was asked for."""
+        args, plan = how if args is None else args, _ARRANGE[what](self, page, **how)
+        if plan.objects:
+            # What happened to each line, for the edits that come later. A new one is told by the
+            # line it was made from.
+            plan.places = [(line, d, (*self._place(page, line.index), *((mark,) if new else ())))
+                           for line, d, new in plan.lines]
+            # A row consists of many parts; the highest of them stands above the text in it.
+            box = max(plan.boxes, key=lambda b: (b[3], -b[0])) if what.endswith("_row") \
+                and plan.boxes else (*plan.boxes, (0.0,) * 4)[0]
+            x0, y0, x1, y1 = (round(v, 1) for v in box)
+            # Listed among the lines of text by its height on the page. Behind that comes where the
+            # thing is afterwards.
+            now = None
+            if what == "move" and plan.lines and not args.get("keys"):
+                line, d, _ = plan.lines[0]
+                now = arrange.moved(line.bbox, d)
+            elif what in ("move", "resize") and plan.chosen:
+                now = plan.chosen[0][1:]
+            now = now and (round(now[3], 1), round(now[0], 1), round(now[2], 1), round(now[1], 1))
+            step = Step("object", plan.label, partial(_arrange_again, page=page, what=what,
+                                                      args=args, mark=mark), page,
+                        ("object", 0.0, y1, x0, x1, y0, *(("object", 0.0, *now) if now else ())),
+                        after=plan.about
+                        or ", ".join(text.strip() for _, text in args.get("lines", ())))
+            self.commit(plan.label, plan.objects,
+                        touched={**{p: plan.boxes for p in (page, *plan.pages)}, **plan.elsewhere},
+                        steps=[step])
+        return plan
+
+    def without(self, page: int, keys: list, lines: list) -> bytes:
+        """The file as it would be if some things on a page were deleted."""
+        def remove(doc):
+            doc.arrange("remove", page, keys=keys, lines=lines)
+            return doc.data
+        return self.trial(remove)
+
+    def tagged(self, work, lines) -> tags.Part | None:
+        """The part of the file's structure that some lines make up, to copy or delete it too."""
+        return tags.around(self, work, lines) if lines else None
+
+    def _remember(self, page: int, places: list):
+        """Keep where the lines of a page are now, and which of them they were before."""
+        lines = self.page_text(page).lines
+        by: dict = {}
+        for line, d, place in places:
+            c, s = math.cos(line.angle), math.sin(line.angle)
+            by.setdefault(line.text, []).append((line.base + d[1] * c - d[0] * s,
+                                                 line.x0 + d[0] * c + d[1] * s, place))
+        for some in by.values():
+            some.sort(key=lambda t: t[:2])
+        for line in lines:
+            some, far = by.get(line.text, []), 0.3 + 0.3 * line.main.height
+            # Lines beside each other share one baseline, which text that joins them can shift.
+            start = bisect_left(some, line.base - far, key=lambda t: t[0])
+            near = []
+            for k in range(start, len(some)):
+                off = abs(some[k][0] - line.base) + abs(some[k][1] - line.x0)
+                if some[k][0] > line.base + far:
+                    break
+                near.append((off, k))
+                if off < 1e-6:
+                    break           # it cannot be any nearer
+            if near and min(near)[0] < far:
+                line.place = some.pop(min(near)[1])[2]
+        self.state = replace(self.state, arranged={**self.state.arranged,
+                                                   page: (lines, self.state.changes)})
+        self.page_text(page).first = lines
 
     def style_text(self, page: int, line_index: int, start: int, end: int,
                    bold: bool | None = None, italic: bool | None = None) -> list[str]:
@@ -785,8 +981,9 @@ class Document:
         if not op.tf:
             raise EditError("This text takes its font from a shared graphics setting, so its "
                             "style cannot be changed on its own.")
-        here = op.res.get("/Font", {})
-        options = [(str(k).encode("latin-1"), here[k]) for k in here.keys()]
+        here, *more = self.lists(page, op.stream, op.res, "/Font").values()
+        options = [(str(k).encode("latin-1"), here[k]) for k in here.keys()
+                   if all(k in names and names[k].objgen == here[k].objgen for names in more)]
         elsewhere = []
         for p in self.pdf.pages:
             try:
@@ -818,40 +1015,79 @@ class Document:
 
     def _add_font(self, page: int, op, num: int) -> bytes:
         """Give the page a name for a font that other pages use already."""
-        # Read the file's own bytes: the library fills in inherited resources in memory, and
-        # writing those to the page would hide the ones it really uses.
-        holder = self.pdf.pages[page].obj.objgen[0]
-        if op.in_form and self.obj(op.stream).node.get(b"/Resources"):
-            holder = op.stream
-        been = {holder}
-        while not self.obj(holder).node.get(b"/Resources"):
-            parent = self.obj(holder).node.get(b"/Parent")
-            if parent is None or parent.kind != "ref" or parent.value in been:
-                raise EditError("This page does not list its fonts, so none can be added.")
-            holder = parent.value
-            been.add(holder)
-        used = {str(k) for k in op.res.get("/Font", {}).keys()}
-        k = 1
-        while f"/F{k}" in used:
-            k += 1
-        name = b"/F%d" % k
-        self.commit("font name", self._insert(holder, [b"/Resources", b"/Font"], name,
-                                              b"%d %d R" % (num, self.gen(num))))
+        holders, name = self.new_name(page, op.stream, op.res, "/Font", "/F")
+        bodies: dict = {}
+        for holder in holders:
+            bodies.update(self._insert(holder, [b"/Resources", b"/Font"], name,
+                                       b"%d %d R" % (num, self.gen(num)), bodies))
+        self.commit("font name", bodies)
         return name
 
-    def _insert(self, num: int, path: list, key: bytes, value: bytes) -> dict:
-        """Add an entry to a dictionary nested in an object, following references."""
-        body = self.body(num)
+    def holder(self, page: int, stream: int = 0) -> int:
+        """The object with the names of fonts and pictures that a page or a form on it uses."""
+        # Read the file's own bytes: the library fills in inherited resources in memory, and
+        # writing those to the page would hide the ones it really uses.
+        num = self.pdf.pages[page].obj.objgen[0]
+        if stream and self._in_form(stream) and self.obj(stream).node.get(b"/Resources"):
+            num = stream
+        been = {num}
+        while not self.obj(num).node.get(b"/Resources"):
+            parent = self.obj(num).node.get(b"/Parent")
+            if parent is None or parent.kind != "ref" or parent.value in been:
+                return self.pdf.pages[page].obj.objgen[0]       # it starts a list of its own
+            num = parent.value
+            been.add(num)
+        return num
+
+    def lists(self, page: int, stream: int, res, kind: str) -> dict:
+        """{object: the names it has for fonts or pictures} of whatever draws some content.
+
+        Pages can share their content and still have lists of their own for the names in it.
+        """
+        holder = self.holder(page, stream)
+        out = {holder: (res or {}).get(kind, {})}
+        if holder == stream:
+            return out
+        for p in self.others([stream], page):
+            if (n := self.holder(p)) not in out:
+                try:
+                    out[n] = self.pdf.pages[p].resources.get(kind, {})
+                except (AttributeError, KeyError):
+                    out[n] = {}
+        if self._in_form(stream) and (len(out) > 1 or any(
+                stream in inner and self._in_form(n)
+                for n, inner in self.page_text(page).within.items())):
+            raise EditError("This is part of a block that has no list of fonts and pictures of its "
+                            "own, so nothing new can be used in it.")
+        return out
+
+    def new_name(self, page: int, stream: int, res, kind: str, start: str) -> tuple[list, bytes]:
+        """(objects that need it, name) for something new that some content is to use."""
+        lists = self.lists(page, stream, res, kind)
+        used, k = {str(n) for names in lists.values() for n in names.keys()}, 1
+        while f"{start}{k}" in used:
+            k += 1
+        return [*lists], f"{start}{k}".encode()
+
+    def _insert(self, num: int, path: list, key: bytes, value: bytes | None,
+                now: dict | None = None) -> dict:
+        """Add an entry to a dictionary nested in an object, following references.
+
+        value: None takes the entry out. now: bodies that are newer than those of the document.
+        """
+        body = (now or {}).get(num) or self.body(num)
         node = parse_value(body, 0)
         for k, step in enumerate(path):
             child = node.get(step)
+            if child is None and value is None:
+                return {}
             if child is None:
                 for name in reversed(path[k + 1:]):
                     key, value = name, b"<<" + key + b" " + value + b">>"
                 key, value = step, b"<<" + key + b" " + value + b">>"
                 break
             if child.kind == "ref":
-                return self._insert(child.value, path[k + 1:], key, value)
+                return self._insert(child.value, path[k + 1:], key, value, now)
             node = child
         new = patch_dict(body[node.start:node.end], {key: value})
         return {num: splice(body, [(node.start, node.end, new)])}
@@ -942,12 +1178,8 @@ class Document:
         Changing the block changes all these pages, and their own words stay as they are.
         """
         used = source.union(changed) if source else ()
-        shared = [n for n in changed if len(self.drawn_by.get(n, ())) > 1 or self._in_form(n)]
-        if len(used) < 2 or not shared:
-            return
-        for p in range(self.page_count):
-            there = self.streams(p) if p != page else frozenset()
-            if not there.isdisjoint(shared) and not used <= there:
+        for p in self.others(changed, page) if len(used) > 1 else ():
+            if not used <= self.drawing.on(p):
                 raise EditError(f"A part of this line is also used on page {p + 1}, which would "
                                 "come out wrong. Edit the line by hand.")
 
@@ -1241,10 +1473,6 @@ class Document:
 
     # -- facts about the file
 
-    @property
-    def revisions(self) -> int:
-        return self.raw.data.count(b"%%EOF") if self.raw else 1
-
     def thickened(self, page: int) -> frozenset:
         """The characters of a page that look bold although their font is not."""
         return drawn.thickened(self, self.page_text(page))
@@ -1298,11 +1526,12 @@ class Document:
 
     # -- saving
 
-    def output(self, mode: str = "same", touch_date: bool = True, when=None) -> bytes:
+    def output(self, mode: str = "same", touch_date: bool = False, when=None) -> bytes:
         """File contents to save.
 
         same:   changed objects are rewritten where they were, nothing is added
         append: the original bytes stay as they are and a revision is added
+        touch_date: set the modified date, if the file has one; otherwise it stays as it is
         when:   the modified date, if not now
         """
         if not self.state.changes:
@@ -1311,7 +1540,7 @@ class Document:
         if mode == "same" and self.signatures():
             raise ReadOnly("This PDF is digitally signed. Save it as an added revision so the "
                            "signed version stays inside the file.")
-        ch = self.state.changes
+        ch = self.state.changes if mode == "same" else self._with_version_added()
         when = when or _now() if touch_date else self.stamped
         if when and not self.state.dates_set:
             from .metadata import touch_dates
@@ -1324,13 +1553,29 @@ class Document:
         try:
             with pikepdf.open(io.BytesIO(data)) as pdf:
                 pages = len(pdf.pages)
-        except pikepdf.PdfError:
+        except (pikepdf.PdfError, UnicodeDecodeError):
             pages = None
         if pages != self.page_count:
             raise DamagedPdf("The saved file did not read back correctly, so nothing was written.")
         return data
 
-    def result(self, mode: str = "same", touch_date: bool = True) -> bytes:
+    def _with_version_added(self) -> Changes:
+        """The changes for a revision that is added at the end.
+
+        The first line stays, so a later version is said in the catalog, where readers look too.
+        """
+        ch = self.state.changes
+        if not ch.version:
+            return ch
+        if ch.version < self.raw.version:
+            raise ReadOnly(f"The first line of this file says PDF {self.raw.version}, and adding "
+                           "the changes at the end keeps it. For a lower version, choose “Keep "
+                           "the original structure” in the Save menu.")
+        root = self.pdf.Root.objgen[0]
+        body = patch_dict(self.body(root), {b"/Version": b"/" + ch.version.encode()})
+        return ch.with_({root: body}, version="")
+
+    def result(self, mode: str = "same", touch_date: bool = False) -> bytes:
         """What was saved if nothing has changed since, down to the time, or else what would be."""
         if self.saved_as and self.state is self.saved_state and self.saved_as[0] == (mode, touch_date):
             return self.saved_as[1]
@@ -1347,7 +1592,7 @@ class Document:
                              + str(time.time_ns()).encode()).digest()
         return (old[:second.start] + rawpdf.encode_string(digest, True) + old[second.end:])
 
-    def save(self, path=None, mode: str = "same", touch_date: bool = True) -> Path:
+    def save(self, path=None, mode: str = "same", touch_date: bool = False) -> Path:
         """Write the file. The original stays the reference, so undo and checks still work."""
         path, when = Path(path or self.path), _now()
         data = self.output(mode, touch_date, when)
@@ -1365,6 +1610,24 @@ class Document:
         """What the file says about itself. Saving sets the dates, so then it is what was saved."""
         from .metadata import read
         return self.saved_meta if self.saved_meta and self.state is self.saved_state else read(self)
+
+    def details(self, unit: str = "mm") -> list[tuple[str, str]]:
+        """Pages, size, fonts and other facts about the file as it is on the disk."""
+        from . import details
+        if unit not in self._facts:         # no edit changes these
+            self._facts[unit] = details.of_pdf(self.pdf, unit)
+            try:
+                signed = len(self.signatures())
+            except details.FAULTS:
+                signed = 0
+            if signed:
+                self._facts[unit]["Signatures"] = str(signed)
+        return details.listed(self._facts[unit], self.stored)
+
+    @property
+    def stored(self) -> bytes:
+        """The file as it was last saved here, or as it was opened."""
+        return self.saved_as[1] if self.saved_as else self.base
 
 
 def _is_form(node) -> bool:
@@ -1399,7 +1662,7 @@ def _pattern(query: str, match_case: bool, words=False):
     return re.compile(text, 0 if match_case else re.IGNORECASE)
 
 
-def _visible(page) -> tuple:
+def visible(page) -> tuple:
     """The part of a page that viewers show, in page space."""
     try:
         a, b = ([float(v) for v in box] for box in (page.mediabox, page.cropbox))

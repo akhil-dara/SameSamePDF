@@ -4,7 +4,10 @@ import io
 import pikepdf
 import pytest
 from conftest import ARIAL, arial_pdf, raw_pdf
+from fontTools.ttLib import TTFont
+from fontTools.ttLib.tables.DefaultTable import DefaultTable
 
+from samesamepdf import cli
 from samesamepdf.document import Document
 from samesamepdf.verify import compare
 
@@ -102,3 +105,21 @@ def test_a_letter_is_drawn_as_the_page_draws_it_already():
     assert doc.page_text(0).lines[0].text == "bab"
     doc.edit_text(0, 0, "baba")
     assert codes(doc) == b"b\x81b\x81"
+
+
+def test_remarks_of_the_font_library_stay_out_of_the_command_line(tmp_path, caplog):
+    path = tmp_path / "a.pdf"
+    with pikepdf.open(io.BytesIO(arial_pdf("Some text", "word"))) as pdf:
+        stream = next(o for o in pdf.objects if isinstance(o, pikepdf.Dictionary)
+                      and "/FontFile2" in o).FontFile2
+        font = TTFont(io.BytesIO(stream.read_bytes()))
+        odd = DefaultTable("hmtx")
+        odd.data = font.getTableData("hmtx") + b"\0\0\0\0"      # more than there are letters
+        font["hmtx"] = odd
+        new = io.BytesIO()
+        font.save(new)
+        stream.write(new.getvalue())
+        pdf.save(path)
+    # Two of these letters are missing in the file, so its font is taken apart.
+    assert not cli.main(["replace", "text", "book", str(path), "-o", str(tmp_path / "b.pdf")])
+    assert not caplog.records

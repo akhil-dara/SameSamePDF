@@ -6,17 +6,29 @@ import math
 import re
 import statistics
 import unicodedata
+from bisect import bisect_right
 from dataclasses import dataclass, field, replace
-from itertools import accumulate
+from itertools import accumulate, islice, takewhile
 
 import pikepdf
 from fontTools.ttLib import TTFont
 
 from . import drawn, follow
 from . import fonts as F
-from .content import SPACE_GAP, Char, EditError, Line, PageText, line_box, meet
+from .content import (
+    REPEATED,
+    SPACE_GAP,
+    Char,
+    EditError,
+    Line,
+    PageText,
+    line_box,
+    line_start,
+    meet,
+)
 from .diffing import Matcher
 from .fonts import MOST_CMAP
+from .objects import scene
 from .rawpdf import (
     WS,
     encode_string,
@@ -112,11 +124,18 @@ def first_form(line: Line, page_text: PageText) -> tuple[Line, list[Line]]:
     An earlier edit can have pushed the line past its margin or unstretched it, so the
     original says best how it is meant to be set.
     """
-    for o in page_text.first:
-        if abs(o.angle - line.angle) < 0.01 and abs(o.base - line.base) < 0.5 \
-                and o.x0 < line.x1 and line.x0 < o.x1:
-            return o, page_text.first
-    return line, page_text.lines
+    first, by_height = page_text.heights
+    if first is not page_text.first:
+        by_height = sorted(page_text.first, key=lambda o: o.base)
+        page_text.heights = page_text.first, by_height
+    start = bisect_right(by_height, line.base - 0.5, key=lambda o: o.base)
+    found = [o for o in takewhile(lambda o: o.base < line.base + 0.5, islice(by_height, start, None))
+             if abs(o.angle - line.angle) < 0.01 and o.x0 < line.x1 and line.x0 < o.x1]
+    if not found:
+        return line, page_text.lines
+    # Text that was moved can stand on top of other text.
+    return min(found, key=lambda o: (o.text != line.text, abs(o.x0 - line.x0))) \
+        if len(found) > 1 else found[0], page_text.first
 
 
 def alignment(line: Line, page_text: PageText) -> str:
@@ -477,14 +496,28 @@ def edit_line(doc, page_text: PageText, line: Line, new: str | None, align: str 
 
     twins = _with_copies(line, placed, targets, deleted, before, after, font, gaps)
     ops |= {c.op for c in twins}
+    if cuts := emptied(page_text, deleted, {k for new in (before, after) for k, some in new.items()
+                                            if any(n.text.strip() for n in some)}):
+        drawings = scene(doc, page_text.number)
+        if drawings.problem or drawings.full or not drawings.through.isdisjoint(cuts):
+            raise EditError("A colour or picture shows through these letters, so leave at least one.")
 
-    pieces = {}
-    for sid in {o.stream for o in ops}:
-        data = page_text.data(doc, sid)
-        starts, edits = _reposition(page_text.chains, sid, data, targets, deleted, before, after)
-        edits += _rewrite(page_text.ops[sid], data, targets, deleted, before, after, starts, ops)
-        if edits:
-            pieces[sid] = edits
+    pieces, own = {}, {o.stream for o in ops}
+    parts = [n for n in page_text.parts if page_text.ops[n]]
+    for some in (parts, *([n] for n in own.difference(parts))):
+        off = 0.0       # how far the pen is off where a part ends; the next one can go on there
+        for sid in some:
+            if sid not in own and not (abs(off) > 1e-9 and page_text.ops[sid][0].continues):
+                off = 0.0
+                continue
+            data = page_text.data(doc, sid)
+            starts, edits = _reposition(page_text.chains, sid, data, targets, deleted, before, after)
+            new, off = _rewrite(page_text.ops[sid], data, targets, deleted, before, after, starts, ops, off)
+            if edits or new:
+                pieces[sid] = edits + new
+    doc.reaches_whole(page_text.number, [n for n in parts if n in pieces])
+    if not page_text.again.isdisjoint(pieces):
+        raise EditError(REPEATED)
 
     _track(track, line, found, kept_text, targets, deleted, bool(font))
     x0 = min(line.x0, line.x0 + lead)
@@ -511,7 +544,7 @@ def edit_line(doc, page_text: PageText, line: Line, new: str | None, align: str 
         boxes += more
         notes += notes_
     pages = _other_pages(doc, page_text, pieces, line)
-    notes += elsewhere(pages, any(o.in_form for o in ops))
+    notes += elsewhere(doc.others(pieces, page_text.number))
     return EditResult(objects, boxes, chosen, notes, edited, _beyond(edited, page_text.box)
                       > _beyond(line, page_text.box) + 0.5, pages, pieces, track)
 
@@ -532,6 +565,23 @@ def layer(line: Line, n: int) -> dict:
         after.append(last)
     return {c.copies[n]: c for c, a, b in zip(line.chars, before, reversed(after), strict=True)
             if len(c.copies) > n and (a or b)}
+
+
+def emptied(page_text, gone, new=()) -> set:
+    """Where the operators are that limit what is drawn later and lose their last letters.
+
+    gone: the ids of deleted characters. new: of those that get new letters beside them. Returns
+    (stream, start) of all operators in the same text objects, as Scene.through has them.
+    """
+    lost, left, where = set(), set(), {}
+    for o in (o for some in page_text.ops.values() for o in some if o.cut):
+        where.setdefault(o.cut, []).append((o.stream, o.start))
+        for c in (it[1] for it in o.items if it[0] == "char"):
+            if id(c) in new or c.text.strip() and id(c) not in gone:
+                left.add(o.cut)
+            elif c.text.strip():
+                lost.add(o.cut)
+    return {at for cut in lost - left for at in where[cut]}
 
 
 def _with_copies(line, placed, targets, deleted, before, after, font, gaps) -> dict:
@@ -606,6 +656,13 @@ def finish(doc, page_text: PageText, pieces: dict, moved: list) -> tuple[dict, l
         more[sid] = [e for e in more.get(sid, ()) if separate({sid: new}, {sid: [e]})]
     pieces = {sid: [*pieces.get(sid, ()), *more.get(sid, ()), *shapes.get(sid, ())]
               for sid in {*pieces, *more, *shapes}}
+    for track in moved:         # where text comes to stand, the space of an empty cell or line goes
+        ends = [*(p[:2] for p in track.places.values()), *(g[2:4] for g in track.grew),
+                *filter(None, track.gone.values())]
+        if ends and page_text.spaces():
+            area = min(e[0] for e in ends), max(e[1] for e in ends)
+            for sid, some in page_text.without_spaces(track.line, area).items():
+                pieces[sid] = [*pieces.get(sid, ()), *(e for e in some if separate(pieces, {sid: [e]}))]
     return {**rewritten(doc, page_text, pieces), **objects}, boxes, notes
 
 
@@ -643,7 +700,7 @@ def rewritten(doc, page_text: PageText, pieces: dict) -> dict:
         elif sid in pieces:
             pieces[sid] = [(0, len(head), b""), *pieces[sid]]
     for sid, edits in pieces.items():
-        body, length = replace_stream(doc.obj(sid), splice(page_text.data(doc, sid), edits))
+        body, length = replace_stream(doc.obj(sid), splice(page_text.data(doc, sid), edits, True))
         objects[sid] = body
         objects.update(length)
     return objects
@@ -675,10 +732,10 @@ def _news(line: Line, i: int, j: int, what, font, gaps) -> tuple:
     op = style_op(line, i, j, inserted if typed and not font else "")
     if not op.font.supported:
         raise EditError(f"{op.font.typeface} uses a character map that is not supported yet.")
-    if any(c.op and c.op.actual_text for c in chars[i:j]) or (inserted and op.actual_text) or (
-            not typed and any(c.op and c.op.actual_text for c in what)):
-        raise EditError("This text carries a separate hidden reading text, or is drawn in more "
-                        "than one place. Editing it would make the two disagree.")
+    for o in {id(c.op): c.op for c in (*chars[i:j], *(() if typed else what)) if c.op}.values():
+        o.changeable("Editing it would make the two disagree.")
+    if inserted:
+        op.changeable("Editing it would make the two disagree.")
     if font:
         pen, where, host = _host(chars, i, j, op, *font)
         return _restyled(chars[i:j], pen), where, host
@@ -771,7 +828,7 @@ def _as_pen(host, op):
     # ones from 4 on cut out what is drawn later.
     if host.mode != op.mode and {host.mode, op.mode} != {b"0", b"3"}:
         return None
-    if host.alpha != op.alpha:
+    if host.alpha != op.alpha or host.blend != op.blend:
         return None
     if host.fill != op.fill and op.mode not in (b"0", b"3"):
         return None
@@ -809,6 +866,12 @@ def changed_area(line: Line) -> list:
     return _with_layers(line, [line_box(line, *_ink(line))])
 
 
+def seen_area(line: Line) -> list:
+    """The same with the letters that reach out of it, such as signs of an icon font."""
+    area = changed_area(line)
+    return area + _strays(area[0], line)
+
+
 def _strays(area, *lines) -> list:
     """Boxes of the letters that reach out of the area their line takes up."""
     out = {}
@@ -819,15 +882,11 @@ def _strays(area, *lines) -> list:
     return list(out.values())
 
 
-def elsewhere(pages, in_form: bool) -> list[str]:
-    """What to say about an edit that also shows in other places."""
-    out = []
-    if in_form:
-        out.append("This text is in a reusable block, so other places that use it change too.")
-    if pages:
-        names = ", ".join(str(p + 1) for p in pages[:5]) + (", …" if len(pages) > 5 else "")
-        out.append(f"The same text is drawn on page {names}, so it changes there too.")
-    return out
+def elsewhere(pages) -> list[str]:
+    """What to say about an edit that also shows on other pages."""
+    some = list(islice(pages, 6))       # looking at all of them could take a while
+    names = ", ".join(str(p + 1) for p in some[:5]) + ", …" * (len(some) > 5)
+    return [f"The same content is drawn on page {names}, so it changes there too."] * bool(some)
 
 
 def _other_pages(doc, page_text, objects, line) -> tuple:
@@ -901,9 +960,7 @@ def next_to_style(line: Line, start: int, end: int, bold, italic):
         want = face, b if bold is None else bold, i if italic is None else italic
         if want == op.font.style:
             continue
-        if op.actual_text:
-            raise EditError("This text carries a separate hidden reading text, or is drawn in more "
-                            "than one place. Its style cannot be changed safely.")
+        op.changeable("Its style cannot be changed safely.")
         last = k + 1
         for m in range(k + 1, inside[-1] + 1):
             c = line.chars[m]
@@ -987,8 +1044,12 @@ def _reposition(chains, sid, data, targets, deleted, before, after):
                     if after_it[1][0] != d:     # the next line would be dragged along
                         shift = (0.0, 0.0)
                 step = shift if m.operator == b"Tm" else (shift[0] - prev[0], shift[1] - prev[1])
-                got = _change_numbers(m, data, step, op.em, edits)
-                shift = got if m.operator == b"Tm" else (got[0] + prev[0], got[1] + prev[1])
+                if not d and max(map(abs, step)) > 1e-6:        # it stays where it was
+                    down = data[slice(*m.numbers[1])] if m.operator == b"TD" else b""
+                    edits.append((m.numbers[0][0], m.end, line_start(m.line, m.frame, down)))
+                else:
+                    got = _change_numbers(m, data, step, op.em, edits)
+                    shift = got if m.operator == b"Tm" else (got[0] + prev[0], got[1] + prev[1])
             if op:
                 starts[id(op)] = shift[0] * math.cos(op.angle) + shift[1] * math.sin(op.angle)
             prev = shift
@@ -1020,14 +1081,14 @@ def _change_numbers(m, data, step, em, edits) -> tuple[float, float]:
     return got[0] * a + got[1] * c, got[0] * b + got[1] * d
 
 
-def _rewrite(ops, data, targets, deleted, before, after, starts, mine):
+def _rewrite(ops, data, targets, deleted, before, after, starts, mine, dev) -> tuple[list, float]:
     """Operator replacements for one content stream.
 
     The pen is tracked twice, as it was and as it will be. An operator is only
     rewritten if text in it changed or if it would otherwise start in the wrong
-    place.
+    place. dev: how far the pen is off at the start. Returns also how far it is at the end.
     """
-    edits, dev = [], 0.0
+    edits = []
     for op in ops:
         if not op.continues:
             dev = starts.get(id(op), 0.0)
@@ -1088,7 +1149,7 @@ def _rewrite(ops, data, targets, deleted, before, after, starts, mine):
         if touched:
             glue = b" " if data[op.end - len(op.operator) - 1] in WS else b""
             edits.append((op.start, op.end, _serialise(op, parts, glue)))
-    return edits
+    return edits, dev
 
 
 def _serialise(op, parts, glue) -> bytes:

@@ -1,12 +1,11 @@
 """Files made to do harm: they may be refused, but never freeze the program or fool the user."""
 import io
-import time
 import zlib
 from functools import lru_cache
 
 import pikepdf
 import pytest
-from conftest import paragraphs, raw_pdf, resave, standard, with_xmp
+from conftest import paragraphs, quick, raw_pdf, resave, standard, with_xmp
 from fontTools.fontBuilder import FontBuilder
 from fontTools.misc.psCharStrings import T2CharString
 from fontTools.pens.ttGlyphPen import TTGlyphPen
@@ -25,10 +24,9 @@ from samesamepdf.rawpdf import DamagedPdf, RawFile
 
 @pytest.fixture(autouse=True)
 def soon():
-    """Each of these files once took minutes, or for ever."""
-    start = time.perf_counter()
-    yield
-    assert time.perf_counter() - start < 120        # without a limit it would be hours
+    """Each of these files once took minutes, hours, or for ever."""
+    with quick(4):
+        yield
 
 
 @lru_cache
@@ -152,11 +150,11 @@ def test_comparing_lists_stays_exact_where_it_matters():
 def test_comparing_texts_that_share_every_second_word(n):
     """The time difflib takes for these grows with the third power of their length."""
     a, b = ([w for i in range(n) for w in ("the", f"{side}{i}")] for side in "ab")
-    start, out = time.perf_counter(), []
+    out = []
     for tag, i, j, k, m in opcodes(a, b):
         assert tag != "equal" or a[i:j] == b[k:m]
         out += b[k:m]
-    assert out == b and time.perf_counter() - start < 60
+    assert out == b
 
 
 # ------------------------------------------------------------------ circles
@@ -458,9 +456,7 @@ def test_fields_that_all_share_their_children():
     for i in range(3000):
         kids.append(pdf.make_indirect(Dictionary(T=f"f{i}", Kids=kids)))
     pdf.Root.AcroForm = Dictionary(Fields=kids)
-    start = time.perf_counter()
     assert Document(saved(pdf)).signatures() == []
-    assert time.perf_counter() - start < 120        # without a limit it would never end
 
 
 def index_file(rows: int, w=b"[1 0 0]", content: bytes | None = None, **parms) -> bytes:
@@ -556,6 +552,5 @@ def test_looking_for_old_values_everywhere_stays_quick():
     for i in range(2000):
         pdf.docinfo[f"/K{i}"] = "aaaaaaaaaa" * 20 + f"{i}"
     pdf.Root.Outlines = pdf.make_indirect(Dictionary(Title="a" * 2_000_000))
-    start = time.perf_counter()
     _, rep = M.scrub(saved(pdf))
-    assert time.perf_counter() - start < 60 and any("too much text" in r for r in rep.remaining)
+    assert any("too much text" in r for r in rep.remaining)

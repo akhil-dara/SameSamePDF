@@ -12,16 +12,20 @@ import pikepdf
 from pikepdf import jbig2
 
 from . import render
-from .content import Interpreter
+from .arrange import inverse
+from .content import EditError, Interpreter, PageText, apply
 from .diffing import opcodes
+from .document import visible
 from .edit import changed_area
 from .fonts import FontCache
+from .objects import scene
 from .rawpdf import RawFile
 
 MOST_PIXELS = 24_000_000        # of a page; two of them are held at a time
 LARGE = 300_000                 # bytes from which on QPDF takes long enough to be noticed
 MOST_PIECES = 16                # that a huge page is drawn in, each of them a picture of its own
 ROUGH = 0.5                     # the scale, of the one asked for, that is not enough to compare
+NEAR = 3                        # pixels between which two pictures of a page can show the same thing
 # A stream packed more than once can hold far more than its size tells, and so can one whose
 # filters are written in a way that hides them.
 _LAYERED = re.compile(rb"/Filter\s*(?:\d|\[\s*(?:\d|/\w+\s*(?:/|\s\d)))|/[A-Za-z]*#[467]")
@@ -103,13 +107,43 @@ def difference_steps(before, after, boxes, scale, most: int = 1):
         if a.shape != b.shape:
             return a.shape[0] * a.shape[1], 0, None
         changed = (a != b).any(axis=2)
+        del a, b, found         # a second look needs as much memory again
         allowed = np.zeros(changed.shape, bool)
         for x0, y0, x1, y1 in spots:
             allowed[max(0, int(y0 - pad) - top):max(0, int(y1 + pad) + 1 - top),
                     max(0, int(x0 - pad)):int(x1 + pad) + 1] = True
-        outside += int((changed & ~allowed).sum())
         inside += int((changed & allowed).sum())
+        beyond = changed & ~allowed
+        if beyond.any():
+            beyond = yield from _seen_twice(before, after, scale, top, beyond)
+        outside += int(beyond.sum())
     return outside, inside, changed if len(pieces) == 1 else None
+
+
+def _seen_twice(before, after, scale: float, top: int, found):
+    """Which of these pixels also differ in a second look, for which the page is a pixel smaller.
+
+    A letter that stands on the edge of a pixel falls to one side or the other when its place
+    differs by a rounding, in the eighth digit for example, and the edge of a large one gets
+    lighter or darker by one of 255 shades. What really differs, does so in both and by more.
+    """
+    high, wide = found.shape
+    first, again = max(0, top - NEAR), []
+    for page in (before, after):
+        again.append(render.smaller(page, scale, first, top + high + NEAR))
+        yield
+    if again[0].shape != again[1].shape:
+        return found
+    differs = (np.maximum(*again) - np.minimum(*again) > 1).any(axis=2)
+    near, y = np.zeros((high + 2 * NEAR, wide + 2 * NEAR), bool), first - (top - NEAR)
+    near[y:y + differs.shape[0], NEAR:NEAR + differs.shape[1]] = differs
+    for axis in (0, 1):         # a pixel counts for those around it as well
+        side = near.swapaxes(0, axis)
+        was = side.copy()
+        for k in range(1, NEAR + 1):
+            side[k:] |= was[:-k]
+            side[:-k] |= was[k:]
+    return found & near[NEAR:-NEAR, NEAR:-NEAR]
 
 
 def used_scale(before, after, scale: float, most: int = 1) -> float:
@@ -128,8 +162,8 @@ def _pieces(page, scale: float) -> list[tuple]:
     return [(y, min(rows, y + high)) for y in range(0, rows, high)]
 
 
-def misplaced(page, lines, boxes) -> list:
-    """Letters in these areas that do not stand where this program expects them.
+def misplaced(page, lines, boxes=None) -> list:
+    """Letters that do not stand where this program expects them, on a page or in some areas.
 
     PDFium reads the file on its own, so when it agrees on every position, the letter
     widths and moves that were written are right and not only right for this program.
@@ -140,7 +174,8 @@ def misplaced(page, lines, boxes) -> list:
     out = []
     for line in lines:
         x0, y0, x1, y1 = line.bbox
-        if not any(x0 < b[2] and b[0] < x1 and y0 < b[3] and b[1] < y1 for b in boxes):
+        if boxes is not None and not any(
+                x0 < b[2] and b[0] < x1 and y0 < b[3] and b[1] < y1 for b in boxes):
             continue
         for k, (ch, x, y) in enumerate(line.origins()):
             # PDFium rounds widths to thousandths of the type size, which adds up along a line.
@@ -152,16 +187,46 @@ def misplaced(page, lines, boxes) -> list:
     return out
 
 
+def moved_wrongly(page, lines, boxes, old, old_lines) -> list | None:
+    """The same after an edit in these areas, or None where that cannot be judged.
+
+    Where the two do not agree about the page as it was, there is no telling. PDFium leaves out
+    a narrow letter that stands twice in a row, for example, and a copy of it as well.
+    """
+    bad = misplaced(page, lines, boxes)
+    if not bad:
+        return bad
+    if misplaced(old, old_lines, boxes):
+        return None
+    known = {(c.op.font.name, c.text) for c in misplaced(old, old_lines)}
+    return [c for c in bad if (c.op.font.name, c.text) not in known] or None
+
+
 class _Lines:
-    """The lines of a file's pages, as this program reads them."""
+    """The lines of a file's pages, as this program reads them, and what else is drawn there."""
 
     def __init__(self, data: bytes):
-        self.data, self.pdf = data, None
+        self.data, self.pdf, self.raw, self.last = data, None, None, None
 
     def of(self, page: int) -> list:
-        if self.pdf is None:
-            self.pdf = pikepdf.open(io.BytesIO(self.data))
-        return Interpreter(FontCache()).page(self.pdf.pages[page]).lines
+        return self.page_text(page).lines
+
+    def things(self, page: int) -> list:
+        return scene(self, page).pieces
+
+    def page_text(self, page: int) -> PageText:
+        if self.last is None or self.last.number != page:
+            if self.pdf is None:
+                self.pdf = pikepdf.open(io.BytesIO(self.data))
+            self.last = Interpreter(FontCache()).page(self.pdf.pages[page])
+            self.last.number, self.last.box = page, visible(self.pdf.pages[page])
+        return self.last
+
+    def stream_data(self, num: int) -> bytes:
+        if self.raw is None:
+            self.raw = RawFile(self.data)
+        entry = self.raw.entries[num]
+        return self.pdf.get_object(num, entry[2] if entry[0] == "n" else 0).read_bytes()
 
     def close(self):
         if self.pdf is not None:
@@ -402,6 +467,25 @@ class _Look:
             abs(a - b) < 0.05 for a, b in zip(self.spots, other.spots))
 
 
+class _Thing:
+    """What a drawn thing is, to know it again on another page, where it can stand elsewhere."""
+
+    def __init__(self, piece):
+        x0, y0, x1, y1 = piece.box
+        self.boxes = [(x0 - 0.5, y0 - 0.5, x1 + 0.5, y1 + 0.5)]
+        self.shows = piece.kind, piece.style, piece.outer is not None and piece.outer.objgen
+        try:
+            back = inverse(piece.ctm)
+            a, b = apply(back, *piece.full[:2]), apply(back, *piece.full[2:])
+        except EditError:       # it has no size, so it is like nothing else
+            a, b = (math.nan,) * 2, (0, 0)
+        self.size = abs(b[0] - a[0]), abs(b[1] - a[1])
+
+    def like(self, other) -> bool:
+        return self.shows == other.shows and isinstance(other, _Thing) and all(
+            abs(a - b) <= 0.02 * max(a, b) + 0.01 for a, b in zip(self.size, other.size))
+
+
 def _same_font(obj):
     """What two fonts have in common only if they are the same one."""
     return obj.objgen if obj.is_indirect else obj.unparse()
@@ -415,6 +499,15 @@ def _shared_lines(old: list, new: list, streams: frozenset) -> tuple[list, list]
             for lines in (old, new))
     return tuple([_Look(ln) for f, ln in mine if f not in others]
                  for mine, others in ((a, [f for f, _ in b]), (b, [f for f, _ in a])))
+
+
+def _shared_things(old: list, new: list, streams: frozenset) -> tuple[list, list]:
+    """The same for lines, boxes and pictures."""
+    def form(p):
+        return p.kind, p.style, p.name, *(round(v, 2) for v in p.full)
+    a, b = ([(form(p), p) for p in pieces if p.stream in streams] for pieces in (old, new))
+    return tuple([_Thing(p) for f, p in mine if f not in others]
+                 for mine, others in ((a, {f for f, _ in b}), (b, {f for f, _ in a})))
 
 
 def _touch(look: _Look, boxes) -> bool:
@@ -435,21 +528,29 @@ class _Elsewhere:
         self.edited: tuple = ([], [])
 
     def learn(self):
-        """Look at the lines that were edited. Yields after each page."""
+        """Look at what was edited. Yields after each page."""
         for i in sorted(p for p, boxes in self.touched.items() if boxes):
-            self.known[i] = self._lines(i)
+            self.known[i] = self._changed(i)
             for mine, seen in zip(self.known[i], self.edited):
                 for look in mine:
                     if _touch(look, self.touched[i]) and not any(map(look.like, seen)):
                         seen.append(look)
             yield
 
-    def _lines(self, page):
-        return _shared_lines(self.before.of(page), self.after.of(page), self.streams)
+    def _changed(self, page, kinds=(_Look, _Thing)) -> list:
+        """[what is gone, what is new] on a page of what more than one draws."""
+        both, out = (self.before, self.after), [[], []]
+        if _Look in kinds:
+            out = _shared_lines(*(f.of(page) for f in both), self.streams)
+        if _Thing in kinds:
+            things = _shared_things(*(f.things(page) for f in both), self.streams)
+            out = [a + b for a, b in zip(out, things)]
+        return out
 
     def areas(self, page: int) -> list:
         """Where a page may look different because of it."""
-        found = self.known.pop(page) if page in self.known else self._lines(page)
+        found = self.known.pop(page) if page in self.known else self._changed(
+            page, {type(look) for seen in self.edited for look in seen})
         return [box for mine, seen in zip(found, self.edited)
                 for look in mine if any(map(look.like, seen)) for box in look.boxes]
 
@@ -516,11 +617,9 @@ def compare_steps(before: bytes, after: bytes, touched: dict, dpi: int = 110, ow
                 report.unsure.append(f"The text on page {i + 1} changed, but the page looks the "
                                      "same. The text that was edited is hidden or covered there.")
             if boxes:
-                bad = misplaced(b, now.of(i), boxes)
-                # Where the two never agreed, not even on the original, there is no telling.
-                known = not bad or not misplaced(a, was.of(i), boxes)
-                report.pages[-1].placed = not bad if known else None
-                if bad and known:
+                bad = moved_wrongly(b, now.of(i), boxes, a, was.of(i))
+                report.pages[-1].placed = None if bad is None else not bad
+                if bad:
                     report.problems.append(
                         f"Page {i + 1}: “{'”, “'.join(dict.fromkeys(c.text for c in bad))}” "
                         "would not stand in the right place.")

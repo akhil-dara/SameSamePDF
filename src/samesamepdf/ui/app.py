@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
 from .. import __version__
 from . import theme
 from .keeper import Keeper
+from .preferences import Preferences
 from .widgets import (
     Elided,
     Message,
@@ -63,7 +64,8 @@ class Start(QWidget):
         v.addWidget(mark)
         v.addSpacing(4)
         v.addWidget(label("Open a PDF to edit it", "title"))
-        v.addWidget(label("Change text and metadata. The rest of the file stays as it was.", "muted"))
+        v.addWidget(label("Change text, tables, pictures and metadata. The rest of the file stays as "
+                          "it was.", "muted"))
         v.addSpacing(8)
         self.open_btn = button("Open PDF…", "primary", "open", "Ctrl+O", window.choose)
         v.addLayout(row(self.open_btn, None))
@@ -160,8 +162,10 @@ class Window(QMainWindow):
         super().__init__()
         self.fault = ""
         self.settings = settings or app_settings()
+        self.prefs = Preferences(self.settings, self)
         self.doc, self.level = None, ""
         self.keeper = Keeper(Path(self.settings.fileName()).with_name("unsaved"), self)
+        self.keeper.on = self.prefs.on("recovery")
         self.setWindowTitle("SameSamePDF")
         self.setWindowIcon(app_icon())
         self.setAcceptDrops(True)
@@ -183,26 +187,26 @@ class Window(QMainWindow):
         foot = QWidget(objectName="foot")
         foot.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         f = QHBoxLayout(foot)
-        f.setContentsMargins(14, 5, 14, 5)
-        self.status = label("")
+        f.setContentsMargins(14, 3, 14, 3)
+        self.status = Elided()
         self.status.setMinimumHeight(18)    # as high as its icon, which comes and goes
         self.status_icon = label("")
         f.addWidget(self.status_icon)
         f.addWidget(self.status, 1)
-        self.facts = label("", "muted")
-        f.addWidget(self.facts)
-        self.keys_btn = button("Shortcuts", "link", tip="Every keyboard shortcut",
-                               slot=lambda: self.show_help(1))
-        f.addWidget(self.keys_btn)
         self.said = QTimer(self, singleShot=True, interval=9000, timeout=lambda: self.say(""))
+        foot.setFixedHeight(42)         # on every screen and with any message, so that nothing jumps
         self.foot = foot
         v.addWidget(foot)
         foot.hide()
         self._shortcuts()
+        if not self.prefs.on("recent"):
+            self.settings.remove("recent")      # another window may have written there after all
         self.start.refresh(self._recent())
         self.start.show_kept(self.keeper.left())
         self.start.open_btn.setFocus()
         self._update()
+        self.prefs.changed.connect(self._set)
+        self.dressing = False
         QApplication.instance().styleHints().colorSchemeChanged.connect(self._theme)
 
     def _load_views(self):
@@ -212,9 +216,11 @@ class Window(QMainWindow):
         from .check_view import CheckView
         from .edit_view import EditView
         from .metadata_view import MetadataView
-        self.edit, self.meta, self.check = EditView(), MetadataView(self.settings), CheckView()
+        self.edit, self.meta, self.check = EditView(self.prefs), MetadataView(
+            self.settings, self.prefs), CheckView()
         for w in (self.edit, self.meta, self.check):
             self.stack.addWidget(w)
+        self.foot.layout().addWidget(self.edit.foot)
         for w in (self.edit, self.meta):
             w.changed.connect(self._changed)
             w.status.connect(self.say)
@@ -274,17 +280,18 @@ class Window(QMainWindow):
             menu.addAction(a)
         modes.triggered.connect(lambda _: self._mode_changed())
         menu.addSeparator()
-        self.touch = QAction("Update the modified date, if the file has one", self, checkable=True)
-        self.touch.setChecked(self.settings.value("touch_date", "true") == "true")
-        self.touch.toggled.connect(lambda on: self.settings.setValue(
-            "touch_date", "true" if on else "false"))
+        self.touch = QAction("Set the modified date to now, if the file has one", self,
+                             checkable=True)
+        self.touch.setChecked(self.prefs.on("set_modified_date"))
+        self.touch.toggled.connect(lambda on: self.prefs.turn("set_modified_date", on))
         self.touch.toggled.connect(lambda _: self._mode_changed())
         menu.addAction(self.touch)
         self.save_more.setMenu(menu)
+        self.settings_btn = tool("settings", "Settings", "Settings (Ctrl+,)", self.show_settings)
         self.help_btn = tool("help", "Help", "Help (F1)", self.show_help)
         right = QWidget()
         right.setLayout(row(None, self.undo_btn, self.redo_btn, self.save_btn, self.save_more,
-                            self.help_btn, spacing=6))
+                            self.settings_btn, self.help_btn, spacing=6))
         lay.addWidget(right, 1)
         return bar
 
@@ -295,22 +302,59 @@ class Window(QMainWindow):
                            (QKeySequence.StandardKey.Undo, self.undo),
                            (QKeySequence.StandardKey.Redo, self.redo),
                            (QKeySequence("Ctrl+Shift+Z"), self.redo),
+                           (QKeySequence("Ctrl+,"), self.show_settings),
                            (QKeySequence("F1"), self.show_help)):
             QShortcut(QKeySequence(keys), self, slot)
 
     def show_help(self, page: int = 0):
         """The help window, on one of its pages. Asking again brings the open one forward."""
         from .help import Help
-        box = self.findChild(Help) or Help(self)
+        box = next((h for h in self.findChildren(Help) if h.isVisible()), None) or Help(self)
         box.turn_to(page)
         box.open()
         box.raise_()
+
+    def show_settings(self):
+        """The settings, beside the work: what is changed there shows at once."""
+        from .settings import Settings
+        box = next((s for s in self.findChildren(Settings) if s.isVisible()), None) or Settings(
+            self.prefs, self)
+        box.show()
+        box.raise_()
+        box.activateWindow()
+
+    def _set(self, name: str):
+        """A setting was changed, here or in the window for that."""
+        if name == "appearance":
+            self._theme()
+        elif name == "save":
+            self._usual_mode()
+            self._mode_changed()
+        elif name == "set_modified_date":
+            self.touch.setChecked(self.prefs.on(name))
+        elif name == "recovery":
+            self.keeper.on = self.prefs.on(name)
+            self.keeper.follow(self.doc)
+        elif name == "recent" and not self.prefs.on(name):
+            self.settings.remove("recent")
+            self.open_more.setEnabled(False)
+            self.start.refresh([])
+            self._update()
+        if name == "units" and self.doc:
+            self.meta.reload()
+        if self.edit:
+            self.edit.follow(name)
+
+    def _usual_mode(self):
+        """Save the open file the usual way. A signed one can only have changes at its end."""
+        at_end = self.prefs["save"] == "append" or bool(self.doc and self.doc.signatures())
+        (self.append if at_end else self.same).setChecked(True)
 
     # -- state
 
     def _opened(self) -> list:
         """Files opened last, also those on a drive that is not connected now."""
-        v = self.settings.value("recent", [])
+        v = self.settings.value("recent", []) if self.prefs.on("recent") else []
         return [v] if isinstance(v, str) else list(v or [])
 
     def _recent(self) -> list:
@@ -331,7 +375,7 @@ class Window(QMainWindow):
         log = self._log(kind, exc, trace)
         self.say("Something went wrong in this program, and the last step may not be complete. "
                  "Details are in errors.txt.", "error")
-        self.status.setToolTip(tip(str(log)))
+        self.status.setToolTip(str(log))
 
     def _log(self, kind, exc, trace) -> Path:
         """Write what went wrong to a file on this computer, for whoever wants to report it."""
@@ -363,7 +407,9 @@ class Window(QMainWindow):
 
     def _update_save(self):
         d = self.doc
-        self.save_btn.setEnabled(bool(d and not d.locked and (d.modified or self.edit.pending)))
+        typing = bool(d and self.edit.pending)
+        self.save_btn.setEnabled(bool(d and not d.locked and (d.modified or typing)))
+        self.undo_btn.setEnabled(bool(d and (d.undo_stack or typing)))      # it takes back typing, too
         self.save_more.setEnabled(bool(d and not d.locked))
 
     def _update(self):
@@ -376,7 +422,6 @@ class Window(QMainWindow):
         self.open_more.setVisible(bool(d) and self.open_more.isEnabled())
         dirty = bool(d and d.modified)
         self._update_save()
-        self.undo_btn.setEnabled(bool(d and d.undo_stack))
         self.redo_btn.setEnabled(bool(d and d.redo_stack))
         self.name.setText(d.path.name if d else "")
         self.name.setToolTip(str(d.path.parent) if d else "")
@@ -387,10 +432,8 @@ class Window(QMainWindow):
             signed = d.signatures()
             self.append.setChecked(self.append.isChecked() or bool(signed))
             self.same.setEnabled(not signed)
-            bits = [f"PDF {d.pdf.pdf_version}", size(len(d.base))]
-            bits += ["Signed"] if signed else []
-            bits += ["Read only"] if d.locked else []
-            self.facts.setText("   ".join(bits))
+        if self.edit:
+            self.edit._place_bar()          # what it offered can be over
 
     def _changed(self):
         self._update()
@@ -423,6 +466,7 @@ class Window(QMainWindow):
             if self.level not in ("warn", "error"):
                 self.say("")
         self.stack.setCurrentIndex(i)
+        self.edit.foot.setVisible(i == 1)
         if i == 1:
             self.edit.canvas.setFocus()     # so that the page keys work right away
         elif i == 2:
@@ -483,6 +527,9 @@ class Window(QMainWindow):
 
     def _remember(self, path: str):
         """Put a file at the top of the recent ones, whichever way its path was written."""
+        if not self.prefs.on("recent"):
+            self.open_more.setEnabled(False)
+            return
         same = os.path.normcase(path)
         recent = [path, *(p for p in self._opened()
                           if os.path.normcase(os.path.normpath(p)) != same)][:12]
@@ -534,8 +581,7 @@ class Window(QMainWindow):
     def _take(self, doc):
         """Show a document on every screen."""
         self.doc = doc
-        self.append.setChecked(False)
-        self.same.setChecked(True)
+        self._usual_mode()
         for view in (self.edit, self.meta, self.check):
             view.set_document(doc)
         self._update()
@@ -555,6 +601,7 @@ class Window(QMainWindow):
     def save(self, path=None) -> bool:
         if not self.doc:
             return False
+        self.edit.canvas.picker.settle()        # arrow keys that were only just pressed
         if self.edit.canvas.active and not self.edit.finish():
             self.say("Not saved. The line you are editing cannot stay like this: change it, or press "
                      "Esc to put it back.", "warn")
@@ -621,6 +668,7 @@ class Window(QMainWindow):
     def _history(self, what):
         if not self.doc:
             return
+        self.edit.canvas.picker.settle()
         if self.edit.canvas.active:
             if self.edit.pending:
                 self.edit.cancel()
@@ -661,6 +709,8 @@ class Window(QMainWindow):
             self.edit.show_step(step)
 
     def _may_leave(self) -> bool:
+        if self.doc:
+            self.edit.canvas.picker.settle()
         if not self.doc or not (self.doc.modified or self.edit.pending):
             return True
         how = self._ask("Save changes", f"Save your changes to {self.doc.path.name}?",
@@ -687,6 +737,8 @@ class Window(QMainWindow):
             self.keeper.release()
             self.settings.setValue("window", self.saveGeometry())
             if self.edit:
+                if self.doc:
+                    self.settings.setValue("zoom", self.edit.canvas.fit or f"{self.edit.canvas.zoom:.3f}")
                 self.edit.dismiss()
                 self.check.set_document(None)
 
@@ -701,7 +753,13 @@ class Window(QMainWindow):
                 break
 
     def _theme(self):
-        theme.apply(QApplication.instance())
+        if self.dressing:               # Windows answers to what is being set here
+            return
+        self.dressing = True
+        try:
+            theme.apply(QApplication.instance(), self.prefs["appearance"])
+        finally:
+            self.dressing = False
         recolor(self)
         if self.doc:
             self.meta.reload()
@@ -709,16 +767,13 @@ class Window(QMainWindow):
             self.edit._show_hits()
 
 
-def size(n: int) -> str:
-    return f"{n / 1024:,.0f} KB" if n < 1024 * 1024 else f"{n / 1024 / 1024:,.1f} MB"
-
-
 def main() -> int:
     sys.setswitchinterval(0.001)     # background work gives way to typing sooner
     app = QApplication(sys.argv)
     app.setApplicationName("SameSamePDF")
-    theme.apply(app)
-    w = Window()
+    settings = app_settings()
+    theme.apply(app, Preferences(settings)["appearance"])
+    w = Window(settings)
     sys.excepthook = w.unexpected
     w.show()
     if len(sys.argv) > 1:

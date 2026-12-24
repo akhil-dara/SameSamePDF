@@ -40,6 +40,14 @@ def image(page, scale: float) -> np.ndarray:
     return np.ascontiguousarray(arr)
 
 
+def alone(data: bytes, scale: float):
+    """The first page of a file as a picture on which nothing is drawn where the page is empty."""
+    page = pdfium.PdfDocument(data)[0]
+    bmp = page.render(scale=scale, fill_color=(0, 0, 0, 0), rev_byteorder=True,
+                      maybe_alpha=False, force_bitmap_format=raw.FPDFBitmap_BGRA)
+    return bmp.to_pil().convert("RGBA")
+
+
 def strip(page, scale: float, top: float, bottom: float) -> tuple[int, np.ndarray]:
     """(first row, pixels) of the rows of image() from top to bottom, without drawing the rest."""
     h = page.get_size()[1]
@@ -53,12 +61,38 @@ def strip(page, scale: float, top: float, bottom: float) -> tuple[int, np.ndarra
     return top, np.ascontiguousarray(bmp.to_numpy()[:, :, :3])
 
 
+def smaller(page, scale: float, top: int = 0, bottom: int | None = None) -> np.ndarray:
+    """What image() and strip() show, with the whole page drawn one pixel smaller.
+
+    What stands on the edge of a pixel falls to one side or the other when its place differs by a
+    rounding. In this picture, the edges of the pixels are elsewhere on the page.
+    """
+    w, h = (max(1, math.ceil(v * scale) - 1) for v in page.get_size())
+    rows = max(1, min(h, h if bottom is None else bottom) - top)
+    bmp = pdfium.PdfBitmap.new_native(w, rows, raw.FPDFBitmap_BGR, rev_byteorder=True)
+    bmp.fill_rect((255, 255, 255, 255), 0, 0, w, rows)
+    how = (bmp, page, 0, -top, w, h, 0, raw.FPDF_ANNOT | raw.FPDF_REVERSE_BYTE_ORDER)
+    raw.FPDF_RenderPageBitmap(*how)
+    if page.formenv:
+        raw.FPDF_FFLDraw(page.formenv, *how)
+    return np.ascontiguousarray(bmp.to_numpy())
+
+
 def point(page, x: float, y: float) -> tuple[float, float]:
     """Page-space point to points from the top left of the page as it is shown."""
     w, h = page.get_size()
     a, b = ctypes.c_int(), ctypes.c_int()
     raw.FPDF_PageToDevice(page, 0, 0, round(w * 512), round(h * 512), 0, x, y, a, b)
     return a.value / 512, b.value / 512
+
+
+def from_device(page, x: float, y: float) -> tuple[float, float]:
+    """The reverse of point()."""
+    w, h = page.get_size()
+    a, b = ctypes.c_double(), ctypes.c_double()
+    raw.FPDF_DeviceToPage(page, 0, 0, round(w * 512), round(h * 512), 0, round(x * 512),
+                          round(y * 512), a, b)
+    return a.value, b.value
 
 
 def to_device(page, box, scale: float):

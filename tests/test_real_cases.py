@@ -162,12 +162,19 @@ def test_a_form_hides_what_leaves_its_box():
 @pytest.mark.parametrize("clip,new", [
     (b"20 247 300 20 re", "Short gypsy line"),          # descenders are cut off as before
     (b"20 20 62.5 260 re", "Short lind"),               # only the side bearing sticks out
-    (b"0 0 m 100 0 l 50 300 l h", "Short line that goes on and on"),    # not a rectangle
+    (b"0 0 m 100 0 l 50 300 l h", "Short lind"),        # not a rectangle
     (b"20 20 40 260 re", "Short linf")])                # reached past the clip already
 def test_a_clip_is_no_reason_to_refuse_what_was_fine(clip, new):
     doc = Document(raw_pdf(CLIPPED.replace(b"20 20 200 260 re", clip)))
     line = next(ln for ln in doc.page_text(0).lines if ln.text == "Short line")
     assert not doc.edit_text(0, line.index, new).off_page
+
+
+def test_text_is_not_written_where_a_clip_of_another_form_hides_it():
+    doc = Document(raw_pdf(CLIPPED.replace(b"20 20 200 260 re", b"0 0 m 100 0 l 50 300 l h")))
+    line = next(ln for ln in doc.page_text(0).lines if ln.text == "Short line")
+    with pytest.raises(EditError, match="cut off"):
+        doc.edit_text(0, line.index, "Short line that goes on and on")
 
 
 # ------------------------------------------------- where letters really are drawn

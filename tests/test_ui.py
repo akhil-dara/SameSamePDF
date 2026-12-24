@@ -20,6 +20,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
     QAbstractButton,
     QApplication,
+    QComboBox,
     QDialog,
     QLabel,
     QLineEdit,
@@ -38,6 +39,7 @@ from samesamepdf import metadata as M
 from samesamepdf.document import Document
 from samesamepdf.ui import theme
 from samesamepdf.ui.app import Window
+from samesamepdf.ui.metadata_view import NOTE, ROLE
 from samesamepdf.ui.widgets import HTML, Elided, Message
 
 
@@ -135,7 +137,7 @@ def test_the_bar_is_large_enough_to_use(win):
     for text in ("March", "98.10"):
         click(win, text)
         QTest.qWait(30)
-        for b in (*e.bar.styles.values(), e.bar.done, e.bar.cancel):
+        for b in (*e.bar.styles.values(), e.bar.align, e.bar.row_btn, e.bar.done):
             assert b.visibleRegion().boundingRect().height() >= 24
         e.field.setText("\U0001F600")
         e._typed()
@@ -374,30 +376,158 @@ def test_the_table_says_what_saving_does_to_the_date(win, tmp_path):
     show(win, tmp_path, with_xmp(standard()))
     win.show_tab(2)
     before = shown()
-    assert "(" not in before
+    field(win, "Title").setText(1, "Old")
+    assert shown() == before                                # it stays, so there is nothing to say
+    assert win.save() and shown() == before
+    win.touch.setChecked(True)
     field(win, "Title").setText(1, "New")
     assert shown() == before + "  (set to now when you save)"
     assert field(win, "Modified").text(1) == before         # not part of the value
     assert win.save() and "(" not in shown() and shown() != before
     saved = shown()
     win.touch.setChecked(False)
-    try:
-        field(win, "Title").setText(1, "Newer")
-        assert shown() == f"{before}  (stays {saved}, as saved)"
-        assert win.save() and shown() == saved
-    finally:
-        win.touch.setChecked(True)
+    field(win, "Title").setText(1, "Newer")
+    assert shown() == f"{before}  (stays {saved}, as saved)"
+    assert win.save() and shown() == saved
 
 
 def test_xmp_is_added_only_where_somebody_types_it(win):
     win.show_tab(2)
-    assert "has no XMP" in win.meta.about.text()
+    t = win.meta.table
+    assert t.isColumnHidden(2) and t.headerItem().text(1) == "Value"
+    assert not win.meta.both.isVisible() and "XMP" not in win.meta.about.text()
     field(win, "Title").setText(1, "Plain")
-    assert not M.read(win.doc).xmp
+    assert not M.read(win.doc).xmp and t.isColumnHidden(2)
+    t.setFocus()
+    t.setCurrentItem(field(win, "Title"), 1)
+    QTest.keyClick(t, Qt.Key.Key_Right)
+    assert t.currentColumn() == 1
+    assert win.meta.xmp_action.isVisible()
+    win.meta.xmp_action.trigger()
+    assert not t.isColumnHidden(2) and t.headerItem().text(1) == "Document information"
+    assert win.meta.both.isVisible() and "has no XMP" in win.meta.about.text()
     field(win, "Title").setText(2, "In both")
     now = M.read(win.doc)
     assert now.info_text()["Title"] == now.xmp.properties()["dc:title"].text == "In both"
-    assert "has no XMP" not in win.meta.about.text()
+    assert "has no XMP" not in win.meta.about.text() and not win.meta.xmp_action.isVisible()
+    for _ in range(2):
+        win.undo()
+    win.open(str(win.doc.path))
+    assert t.isColumnHidden(2)
+
+
+def test_what_the_file_says_about_itself_can_be_changed(win, tmp_path):
+    show(win, tmp_path, standard())
+    win.show_tab(2)
+    t = win.meta.table
+    heads = [t.topLevelItem(i).text(0) for i in range(t.topLevelItemCount())]
+    assert heads == ["Description", "Dates and software", "File",
+                     "Read from the file, view only"]
+    before = field(win, "PDF version").text(1)
+
+    def pick(name, value):
+        t.setFocus()
+        t.setCurrentItem(field(win, name), 1)
+        assert win.status.text() and win.meta.remove_btn.isEnabled() is (name == "Tagged")
+        QTest.keyClick(t, Qt.Key.Key_Return)
+        box, = (b for b in t.viewport().findChildren(QComboBox) if b.isVisible())
+        assert box.currentText() == field(win, name).text(1)
+        box.setCurrentText(value)
+        box.activated.emit(box.currentIndex())
+        QApplication.processEvents()
+        assert field(win, name).text(1) == value and t.state() != t.State.EditingState
+        assert not any(b.isVisible() for b in t.viewport().findChildren(QComboBox))
+    pick("PDF version", "1.7")
+    with pytest.raises(StopIteration):
+        field(win, "Tagged")                        # the file does not say, so neither does the list
+    assert win.meta._do(M.add_field, "Tagged", "No")
+    assert win.meta._do(M.add_field, "Text language", "de")
+    pick("Tagged", "Yes")
+    it = field(win, "Text language")
+    t.setCurrentItem(it, 1)
+    it.setText(1, "English")
+    QApplication.processEvents()
+    assert "code" in win.meta.message.text() and t.viewport().findChild(QLineEdit).text() == "English"
+    t.viewport().findChild(QLineEdit).setText("en-IN")
+    QTest.keyClick(t.viewport().findChild(QLineEdit), Qt.Key.Key_Return)
+    QApplication.processEvents()                    # Qt takes over what was typed a moment later
+    it = field(win, "Text language")
+    assert it.text(1) == "en-IN" and it.data(1, NOTE) == "English"
+    with pikepdf.open(io.BytesIO(win.doc.output())) as pdf:
+        assert (pdf.pdf_version, str(pdf.Root.Lang), pdf.Root.MarkInfo.Marked) == ("1.7", "en-IN", True)
+    t.setCurrentItem(it, 1)
+    win.meta.remove_field()
+    with pytest.raises(StopIteration):
+        field(win, "Text language")
+    for _ in range(6):
+        win.undo()
+    assert field(win, "PDF version").text(1) == before and not win.doc.modified
+
+
+def test_the_list_holds_only_what_the_file_has(win, tmp_path):
+    from test_nothing_added import only
+    show(win, tmp_path, only({"Title": "", "Producer": "P"}))
+    win.show_tab(2)
+    t = win.meta.table
+    names = [t.topLevelItem(g).child(i).text(0) for g in range(3)
+             for i in range(t.topLevelItem(g).childCount())]
+    assert names == ["Title", "Producer", "PDF version"]
+    assert field(win, "Title").text(1) == "" and field(win, "Title").data(1, ROLE + 1) == "Empty"
+    show(win, tmp_path, only({}))
+    win.show_tab(2)
+    assert "no title, dates or other metadata" in win.meta.about.text()
+
+    def fill():
+        d = QApplication.activeModalWidget()
+        box = d.findChild(QComboBox)
+        offered.extend(box.itemText(i) for i in range(box.count()))
+        box.setCurrentText("Author")
+        d.findChildren(QLineEdit)[-1].setText("Someone")
+        next(b for b in d.findChildren(QPushButton) if b.text() == "Add field").click()
+    offered = []
+    QTimer.singleShot(0, fill)
+    win.meta.add_field()
+    assert {"Title", "Author", "Created", "Text language", "Tagged"} <= set(offered)
+    assert "PDF version" not in offered
+    assert M.read(win.doc).info_text() == {"Author": "Someone"}
+    assert "no title" not in win.meta.about.text()
+
+
+def test_a_custom_field_with_one_of_those_names_is_an_ordinary_one(win, tmp_path):
+    show(win, tmp_path, standard())
+    win.show_tab(2)
+    M.change(win.doc, {"Tagged": "by hand"})
+    win.meta.reload()
+    t = win.meta.table
+    it = next(i for i in t.findItems("Tagged", Qt.MatchFlag.MatchExactly | Qt.MatchFlag.MatchRecursive)
+              if i.text(1) == "by hand")
+    t.setCurrentItem(it, 1)
+    assert win.meta.remove_btn.isEnabled()
+    win.meta.remove_field()
+    assert "Tagged" not in M.read(win.doc).info_text()
+
+
+def test_the_table_also_says_what_the_file_is(win, tmp_path):
+    show(win, tmp_path, with_xmp(standard()))
+    win.show_tab(2)
+    t = win.meta.table
+    assert field(win, "Pages").text(1) == "2" and field(win, "Page size").text(1) == "141 × 141 mm"
+    assert f"({len(win.doc.base):,} bytes)" in field(win, "File size").text(1)
+    assert field(win, "Fonts").text(1) == "Helvetica, Times-Roman"
+    it = field(win, "Pages")
+    t.setCurrentItem(it, 1)
+    assert "cannot be typed over" in win.status.text() and not win.meta.remove_btn.isEnabled()
+    QTest.keyClick(t, Qt.Key.Key_Return)
+    assert t.state() != t.State.EditingState
+    win.meta.row_menu(it).actions()[0].trigger()
+    assert QApplication.clipboard().text() == "2"
+    field(win, "Title").setText(1, "A much longer title " * 90)
+    assert t.currentItem().text(0) == "Pages"       # still chosen after the table is filled again
+    assert win.save()
+    size = win.doc.path.stat().st_size
+    assert f"({size:,} bytes)" in field(win, "File size").text(1) and size != len(win.doc.base)
+    win.meta.export_to(str(tmp_path / "m.csv"))
+    assert 'Pages,2,,"Read from the file, view only"' in (tmp_path / "m.csv").read_text("utf-8-sig")
 
 
 def test_adding_a_field_never_replaces_one(win, tmp_path, monkeypatch):
@@ -486,7 +616,7 @@ def test_find_and_replace(win):
     e = win.edit
     e.find_field.setText("cell")
     assert e.count.text() == "Searching…" and wait(lambda: e.at)
-    assert e.count.text() == "1 of 2" and e.results.count() == 2
+    assert wait(lambda: e.count.text() == "1 of 2") and e.results.count() == 2   # the first hit shows before the end
     e.find_next()
     assert e.count.text() == "2 of 2"
     e.find_next()
@@ -494,7 +624,7 @@ def test_find_and_replace(win):
     e.replace_one()
     assert "Left box" in [ln.text for ln in win.doc.page_text(0).lines] or any(
         "Left box" in ln.text for ln in win.doc.page_text(0).lines)
-    assert e.count.text() == "1 of 1" and len(win.doc.undo_stack) == 1
+    assert wait(lambda: e.count.text() == "1 of 1") and len(win.doc.undo_stack) == 1
     e.replace_all()
     assert e.find_message.text().startswith("Replaced 1 on 1 page")
     assert e.changes.count() >= 1
@@ -723,11 +853,15 @@ def test_the_date_set_by_saving_is_shown(win):
     assert win.edit.finish()
     win.show_tab(2)
     before = field(win, "Modified").text(1)
+    assert win.save() and field(win, "Modified").text(1) == before      # saving alone changes none
+    win.touch.setChecked(True)
+    field(win, "Title").setText(1, "New")
     assert win.save()
     shown = field(win, "Modified").text(1)
     with pikepdf.open(win.doc.path) as pdf:
         saved = str(pdf.docinfo["/ModDate"])
     assert shown != before and saved[2:6] in shown and saved[10:12] + ":" + saved[12:14] in shown
+    win.undo()
     win.undo()
     assert field(win, "Modified").text(1) == before
 
@@ -763,6 +897,7 @@ def modified_in_check(win) -> list:
 
 
 def test_check_shows_the_date_that_was_saved(win):
+    win.touch.setChecked(True)
     line = click(win, "March")
     win.edit.field.setText(line.text.replace("March", "April"))
     assert win.edit.finish() and modified_in_check(win)
@@ -775,19 +910,17 @@ def test_check_shows_the_date_that_was_saved(win):
     assert modified_in_check(win) and win.check.after == saved
     win.undo()
     win.redo()
-    assert win.doc.result() == saved
+    assert win.doc.result(touch_date=True) == saved
 
 
 def test_check_leaves_the_date_alone_if_saving_does(win):
     line = click(win, "March")
     win.edit.field.setText(line.text.replace("March", "April"))
-    assert win.edit.finish() and modified_in_check(win)
-    win.touch.setChecked(False)
-    try:
-        assert wait(lambda: win.check.result) and not modified_in_check(win)
-        assert win.save() and win.check.after == win.doc.path.read_bytes()
-    finally:
-        win.touch.setChecked(True)
+    assert win.edit.finish() and not modified_in_check(win)
+    assert "the lines below" in win.check.summary.text()
+    assert win.save() and win.check.after == win.doc.path.read_bytes()
+    win.touch.setChecked(True)
+    assert wait(lambda: win.check.result) and modified_in_check(win)
 
 
 def test_the_app_starts_with_its_slow_parts_side_by_side(tmp_path):
@@ -820,11 +953,33 @@ def test_an_edit_with_letters_in_the_wrong_place_is_taken_back(win, monkeypatch)
     line = click(win, "March")
     win.edit.field.setText("Statement for April")
     assert win.edit.finish()
-    calls = iter([line.chars[:1], []])          # wrong now, right before the edit
-    monkeypatch.setattr(edit_view, "misplaced", lambda *a: next(calls))
+    monkeypatch.setattr(edit_view, "moved_wrongly", lambda *a: line.chars[:1])
     win.edit.check_now()
     assert not win.doc.modified and not win.doc.redo_stack
     assert "taken back" in win.status.text()
+
+
+def test_a_frame_shows_which_row_the_keyboard_is_on(win):
+    from samesamepdf.ui import theme
+    click(win, "March")
+    win.edit.field.setText("Statement for April (page one)")
+    assert win.edit.finish()
+    win.activateWindow()
+    win.show_tab(3)
+    assert wait(lambda: win.check.result) and rows(win)
+    t = win.check.changes
+    assert t.hasFocus() and t.currentItem()
+
+    def framed(x):
+        """Whether the frame passes through the middle of the row at some place."""
+        place, image = t.visualItemRect(t.currentItem()), t.viewport().grab().toImage()
+        scale = image.devicePixelRatio()
+        seen = {image.pixelColor(round((x + d) * scale), round(place.center().y() * scale)).name()
+                for d in range(-3, 3)}
+        return theme.c["accent"].lower() in seen
+    wide = t.viewport().width()
+    assert framed(4) and framed(wide - 4)       # one frame around the row,
+    assert not framed(t.columnWidth(0))         # and none around the first cell
 
 
 def test_the_original_shows_while_a_key_is_held(win):
@@ -1113,14 +1268,12 @@ def test_metadata_that_cannot_be_read_is_not_called_empty(win, tmp_path):
     win.open(str(path))
     win.show_tab(2)
     assert "not readable" in win.meta.message.text()
-    t = win.meta.table
-    title = next(t.topLevelItem(0).child(i) for i in range(t.topLevelItem(0).childCount())
-                 if t.topLevelItem(0).child(i).text(0) == "Title")
-    from samesamepdf.ui.metadata_view import ROLE
+    M.add_field(win.doc, "Title", "Old")
+    win.meta.reload()
+    title = field(win, "Title")
     assert title.data(1, ROLE + 1) is None and title.data(2, ROLE + 1) == "Not readable"
     before = win.doc.data
     title.setText(1, "New title")
-    from samesamepdf import metadata as M
     assert M.read(win.doc).info_text()["Title"] == "New title" and win.doc.data != before
 
 
@@ -1235,7 +1388,7 @@ def test_no_edit_is_saved_before_it_was_checked(win, monkeypatch):
     from samesamepdf.ui import edit_view
     before = Path(win.doc.path).read_bytes()
     first = itertools.count()
-    monkeypatch.setattr(edit_view, "misplaced", lambda page, lines, boxes:
+    monkeypatch.setattr(edit_view, "moved_wrongly", lambda page, lines, *_:
                         lines[0].chars[:1] if next(first) == 0 else [])
     click(win, "March")
     win.edit.field.setText("Statement for April (page one)")
@@ -1499,10 +1652,9 @@ def test_undo_shows_what_it_changed(win, tmp_path):
     win.show_tab(2)
     win.redo()
     assert win.status.text() == "Done again on page 1." and win.stack.currentWidget() is win.meta
-    r = next(r for r in win.meta.rows.values() if r.info_key == "Title")
-    assert win.meta._do(M.set_field, r, "Another title", "both")
+    assert win.meta._do(M.add_field, "Title", "Another title")
     win.undo()
-    assert win.status.text() == "Undone: Edit Title."
+    assert win.status.text() == "Undone: Add Title."
 
 
 def test_letters_that_look_bold_show_as_bold(win, tmp_path):
@@ -1525,7 +1677,7 @@ def test_a_refused_letter_comes_with_a_way_out(win):
     e._typed()
     e._preview()
     assert "“ż”" in e.message.text() and "Word the text without it." in e.message.text()
-    assert not e.bar.fits                   # the width was that of the text before
+    assert not e.bar.tight                  # that was about the text before
     one = e.message.fontMetrics().height() + 2 * e.message.inset
     assert e.message.height() < 2 * one     # no empty room around one line of text
 
@@ -1573,23 +1725,18 @@ def test_messages_are_announced_to_screen_readers(win, monkeypatch):
 def test_the_modified_date_explains_itself(win, tmp_path):
     show(win, tmp_path, with_xmp(standard()))
     win.show_tab(2)
-    m = win.meta
+    win.touch.setChecked(True)
 
-    def pick(key):
-        for g in range(m.table.topLevelItemCount()):
-            for k in range(m.table.topLevelItem(g).childCount()):
-                it = m.table.topLevelItem(g).child(k)
-                if m.rows[it.data(0, Qt.ItemDataRole.UserRole)].info_key == key:
-                    win.say("")
-                    m.table.setCurrentItem(it, 1)
-    pick("ModDate")
+    def pick(name):
+        win.say("")
+        win.meta.table.setCurrentItem(field(win, name), 1)
+    pick("Modified")
     assert "Saving sets this date" in win.status.text()
     pick("Title")
     assert not win.status.text()
     win.touch.setChecked(False)
-    pick("ModDate")
+    pick("Modified")
     assert not win.status.text()
-    win.touch.setChecked(True)
 
 
 def test_ctrl_h_goes_to_the_replacement(win):
@@ -1707,6 +1854,9 @@ def test_opening_a_file_asks_about_its_unsaved_changes(win, monkeypatch, answer)
 def test_nothing_is_kept_once_the_changes_are_gone(win, monkeypatch):
     k = win.keeper
 
+    def empty():        # a virus scanner can put a file of its own there for a moment
+        return wait(lambda: not list(k.folder.iterdir()), 5)
+
     def keep():
         change_a_line(win)
         k.write()
@@ -1715,13 +1865,13 @@ def test_nothing_is_kept_once_the_changes_are_gone(win, monkeypatch):
         return k.file
     file = keep()
     win.undo()
-    assert not file.exists() and not list(k.folder.iterdir())
+    assert not file.exists() and empty()
     file = keep()
     boxes(monkeypatch, "Discard changes")
     win.open(str(win.doc.path))
     assert not file.exists() and not win.doc.modified
     file = keep()
-    assert win.close() and not list(k.folder.iterdir())
+    assert win.close() and empty()
 
 
 def test_a_place_that_cannot_be_written_does_not_stop_the_work(win, tmp_path):

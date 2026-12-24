@@ -9,7 +9,7 @@ import base64
 import hashlib
 import json
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from functools import partial
 from numbers import Integral, Real
@@ -47,7 +47,7 @@ def _functions() -> dict:
     from . import document as d
     from . import metadata as m
     return {f.__name__: f for f in (d._type_again, d._flow_again, d._style_again, d._match_again,
-                                    m.change)}
+                                    d._arrange_again, m.change)}
 
 
 def _pack(v):
@@ -104,6 +104,35 @@ def _not_again(doc):
                     "together with the others. Undo removes all of them.")
 
 
+def _pack_arranged(state) -> list:
+    """For pages where something was moved: how the file differed then, and what each line was."""
+    now, out = state.changes.objects, []
+    for page, (lines, then) in state.arranged.items():
+        out.append([page, [_pack(ln.place) for ln in lines],
+                    _pack({n: b for n, b in then.objects.items() if now.get(n) != b}),
+                    [n for n in now if n not in then.objects]])
+    return out
+
+
+def _unpack_arranged(kept: list, data: bytes, state) -> dict:
+    from .document import Document, Snapshot
+    from .rawpdf import Changes
+    out = {}
+    for page, places, other, missing in kept:
+        objects = {n: b for n, b in state.changes.objects.items() if n not in missing}
+        then = Changes({**objects, **_unpack(other)})
+        doc = Document(data)
+        doc.signed_ok = True
+        doc.adopt(Snapshot(then))
+        lines = doc.page_text(page).lines
+        if len(lines) != len(places):
+            raise ValueError("the lines of a page are not those that were kept")
+        for line, place in zip(lines, places):
+            line.place = _unpack(place)
+        out[page] = lines, then
+    return out
+
+
 def _pack_step(step) -> list:
     try:
         again = _pack(step.again)
@@ -139,7 +168,9 @@ def write(file: Path, doc, state, digest: str = "") -> str:
             "digest": digest, "repaired": doc.repaired, "seen": doc.seen,
             "stamped": doc.stamped and doc.stamped.isoformat()}
     body = {"objects": _pack(changes.objects), "trailer": _pack(changes.trailer),
+            "version": changes.version,
             "touched": _pack(state.touched), "label": state.label,
+            "arranged": _pack_arranged(state), "frames": _pack(state.frames),
             "dates_set": state.dates_set, "steps": [_pack_step(s) for s in state.steps]}
     write_file(file, (json.dumps(head) + "\n" + json.dumps(body) + "\n").encode())
     return digest
@@ -178,13 +209,22 @@ def restore(note: Note):
     with open(note.file, "rb") as f:
         f.readline()
         body = json.loads(f.readline())
-    state = Snapshot(Changes(_unpack(body["objects"]), _unpack(body["trailer"])),
+    state = Snapshot(Changes(_unpack(body["objects"]), _unpack(body["trailer"]),
+                             body.get("version", "")),
                      _unpack(body["touched"]), body["label"], body["dates_set"],
                      tuple(_unpack_step(s) for s in body["steps"]))
+    state = replace(state, arranged=_unpack_arranged(body.get("arranged", []), data, state),
+                    frames=_unpack(body.get("frames", {"dict": []})))
     doc = Document(data, str(note.path))
     doc.repaired, doc.seen, doc.signed_ok = note.repaired, note.seen, True
     doc.stamped = datetime.fromisoformat(note.stamped) if note.stamped else None
     doc.adopt(state)
+    try:
+        same = note.path.read_bytes() == data
+    except OSError:
+        same = False
+    if not same:            # it was saved in between, so what was opened first is not on the disk
+        doc.saved_state = Snapshot(Changes(version="another"))      # equal to no real state
     return doc
 
 

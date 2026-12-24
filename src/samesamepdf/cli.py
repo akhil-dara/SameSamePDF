@@ -3,11 +3,14 @@ from __future__ import annotations
 
 import argparse
 import glob
+import io
 import json
 import sys
 from pathlib import Path
 
-from . import __version__
+import pikepdf
+
+from . import __version__, details
 from . import metadata as M
 from .content import EditError
 from .document import Document, ReadOnly, write_file
@@ -30,12 +33,15 @@ def _target(args, path: Path) -> Path:
 def _finish(args, doc, path):
     if args.dry_run:
         old, new = M.read_pdf(doc.base), M.read(doc)
+        def said(info, xmp, neither):
+            value = next((v for v in (info or None, xmp or None, info, xmp) if v is not None), None)
+            return neither if value is None else value or "(empty)"
         for i in M.import_plan(old, new):
             if i.differs:
-                print(_plain(f"  {i.row.label}: {i.old_info or i.old_xmp or '(not set)'} -> "
-                             f"{i.row.info or i.row.xmp or '(removed)'}"))
+                print(_plain(f"  {i.row.label}: {said(i.old_info, i.old_xmp, '(not set)')} -> "
+                             f"{said(i.row.info, i.row.xmp, '(removed)')}"))
     elif doc.modified or _target(args, path) != path:
-        print("  saved", doc.save(_target(args, path), args.mode, not args.keep_date))
+        print("  saved", doc.save(_target(args, path), args.mode, args.update_date))
 
 
 def main(argv=None) -> int:
@@ -50,9 +56,11 @@ def main(argv=None) -> int:
     out.add_argument("--dry-run", action="store_true", help="show changes, write nothing")
     out.add_argument("--mode", choices=("same", "append"), default="same",
                      help="same: keep the file's structure; append: add a revision")
-    out.add_argument("--keep-date", action="store_true", help="leave the modified date alone")
+    out.add_argument("--update-date", action="store_true",
+                     help="set the modified date to now, if the file has one")
+    out.add_argument("--keep-date", action="store_true", help=argparse.SUPPRESS)    # always so now
 
-    p = sub.add_parser("show", help="print metadata")
+    p = sub.add_parser("show", help="print metadata, pages, size and version")
     p.add_argument("file")
     p = sub.add_parser("export", help="save metadata as a template")
     p.add_argument("file")
@@ -123,9 +131,13 @@ def _run(args, path: Path) -> int:
             print("  kept:", _plain(r))
         return int(bool(rep.remaining))
     if args.cmd == "show":
-        for r in M.rows(M.read_pdf(path.read_bytes()), standard=False):
+        data = path.read_bytes()
+        for r in M.rows(M.read_pdf(data), standard=False):
             print(_plain(f"  {r.label}: {r.info if r.info is not None else r.xmp}"
                          + (f"  [XMP differs: {r.xmp}]" if r.conflict else "")))
+        with pikepdf.open(io.BytesIO(data)) as pdf:
+            for name, value in details.listed(details.of_pdf(pdf), data):
+                print(_plain(f"  {name}: {value}"))
         return 0
     doc = Document.open(path)
     if args.cmd == "export":

@@ -114,3 +114,102 @@ def test_a_part_that_another_page_continues_differently_stays_as_it_is():
     assert doc.data == doc.base
     doc.edit_text(0, 0, "First row, changed")   # nothing of what is shared by halves
     assert rows(doc)[0][0] == rows(doc, 1)[0][0] == "First row, changed"
+
+
+# Lines that consist of several instructions, placed in each of the ways that there are.
+MIXED = (b"0.2 g BT /F1 12 Tf 40 250 Td (Tax ) Tj /F2 12 Tf (form ) Tj /F1 12 Tf (words) Tj 0 -20 Td "
+         b"[(Second ) -30 (row)] TJ ( here) Tj 1 0 0 1 40 200 Tm (Third) Tj 14 TL T* (Fourth) Tj 0 -25 TD "
+         b"(Fifth) Tj ( row) Tj 60 0 Td (beside) Tj -60 -20 Td (Last) Tj ET 40 120 90 1 re f")
+CUTS = between(MIXED)
+
+
+def both(*cuts):
+    return Document(raw_pdf(MIXED)), Document(split(MIXED, *cuts))
+
+
+def place(doc, text):
+    line = next(ln for ln in doc.page_text(0).lines if text in ln.text)
+    return doc._place(0, line.index), line.text
+
+
+@pytest.mark.parametrize("cut", CUTS)
+def test_typing_reaches_over_a_cut_in_a_line(cut):
+    whole, doc = both(cut)
+    for old, new in (("form", "and other form"), ("Tax", "T"), ("Second", "My second"),
+                     ("here", "there"), ("Fifth", "Fif"), ("Last", "Latest")):
+        for d in (whole, doc):
+            line = next(ln for ln in d.page_text(0).lines if old in ln.text)
+            d.edit_text(0, line.index, line.text.replace(old, new))
+        assert rows(doc) == rows(whole), new
+        assert look(doc.data) == look(whole.data)
+        assert compare(doc.base, doc.data, doc.state.touched).clean
+
+
+@pytest.mark.parametrize("what, cut", [*(("move", c) for c in CUTS), *(("copy", c) for c in CUTS[::4]),
+                                       *(("remove", c) for c in CUTS[2::4])])
+def test_text_is_arranged_the_same_wherever_the_page_is_cut(what, cut):
+    whole, doc = both(cut)
+    far = {} if what == "remove" else {"dx": 150, "dy": -30}
+    for text in ("form", "Second", "Third", "Fourth", "Fifth", "Last"):
+        for d in (whole, doc):
+            d.arrange(what, 0, keys=[], lines=[place(d, text)], **far)
+        assert sorted(rows(doc)) == sorted(rows(whole)), text
+        assert look(doc.data) == look(whole.data)
+        rep = compare(doc.base, doc.data, doc.state.touched)
+        assert rep.clean and not rep.problems
+        for d in (whole, doc):
+            d.undo()
+        assert doc.data == doc.base
+
+
+def test_text_is_arranged_in_a_page_cut_everywhere():
+    whole, doc = both(*CUTS)
+    for text, far in (("Second", (150, 5)), ("Fourth", (0, -60)), ("form", (100, 20)), ("Second", (-9, -9)),
+                      ("beside", (30, 60)), ("Third", (200, -100))):
+        for d in (whole, doc):
+            d.arrange("move", 0, keys=[], lines=[place(d, text)], dx=far[0], dy=far[1])
+        assert sorted(rows(doc)) == sorted(rows(whole))
+        assert look(doc.data) == look(whole.data)
+        assert compare(doc.base, doc.data, doc.state.touched).clean
+
+
+def test_a_line_can_be_moved_although_its_text_begins_in_the_next_part():
+    """Its place is set in one part, and the words follow in the next, also over an empty one."""
+    content = b"BT /F1 12 Tf 40 250 Td (Above) Tj 0 -20 Td  0 g  (Words) Tj ( behind) Tj 0 -20 Td (Below) Tj ET"
+    a = content.index(b"  0 g") + 1
+    for cuts in ((a,), (a, a + 5), (a + 5,), (content.index(b" ( beh"),)):
+        doc = Document(split(content, *cuts))
+        for text in ("Above", "Words", "Below"):
+            before = dict(rows(doc))
+            doc.arrange("move", 0, keys=[], lines=[place(doc, text)], dx=30, dy=-70)
+            for t, box in rows(doc):
+                far = (30, -70, 30, -70) if text in t else (0, 0, 0, 0)
+                assert box == pytest.approx([v + w for v, w in zip(before[t], far)], abs=0.02), (cuts, text)
+            assert compare(doc.base, doc.data, doc.state.touched).clean
+            doc.undo()
+
+
+@pytest.mark.parametrize("other", [[0], [1]])
+def test_a_line_that_another_page_shows_only_half_of_is_not_torn_apart(other):
+    cut = MIXED.index(b" /F1 12 Tf (words)") + 1
+    doc = Document(split(MIXED, cut, other=other))
+    with pytest.raises(EditError, match="Page 2 draws a part of this"):
+        doc.edit_text(0, 0, "Tax forms word")
+    assert doc.data == doc.base
+    for k, new in ((0, "Tax and other form words"), (1, "Second row there")):
+        doc.edit_text(0, k, new)                    # that changes one part only
+        assert rows(doc)[k][0] == new and not compare(doc.base, doc.data, doc.state.touched).outside
+
+
+def test_a_column_behind_a_cut_keeps_its_place():
+    content = b"BT /F1 12 Tf 40 250 Td (Left) Tj [-9000 (Right) -300 (side)] TJ 0 -20 Td (Below) Tj ET"
+    whole = Document(raw_pdf(content))
+    assert [t for t, _ in rows(whole)] == ["Left", "Right side", "Below"]
+    for new in ("Left hand", "Le"):
+        whole.edit_text(0, 0, new)
+        for cut in between(content):
+            doc = Document(split(content, cut))
+            doc.edit_text(0, 0, new)
+            assert rows(doc) == rows(whole), cut
+            assert compare(doc.base, doc.data, doc.state.touched).clean
+        whole.undo()

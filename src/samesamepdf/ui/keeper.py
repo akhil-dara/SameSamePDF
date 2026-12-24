@@ -18,7 +18,7 @@ class Keeper(QObject):
 
     def __init__(self, folder: Path, parent=None):
         super().__init__(parent)
-        self.folder = folder
+        self.folder, self.on = folder, True
         self.doc = self.file = self.lock = self.job = self.kept = None
         self.digest = ("", "")      # that of the document, and which one that is
         self.others: dict = {}      # note -> its lock, for what other sessions have left
@@ -31,7 +31,7 @@ class Keeper(QObject):
         if doc is not self.doc:
             self.drop()
             self.doc = doc
-        if not doc or doc.locked or not doc.modified:
+        if not self.on or not doc or doc.locked or not doc.modified:
             self.drop()
         elif doc.state is not self.kept and not self.timer.isActive():
             self.timer.start()

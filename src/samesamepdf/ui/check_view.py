@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from html import escape
 from pathlib import Path
 
 from PySide6.QtCore import QRectF, QSize, Qt, QTimer
@@ -19,7 +20,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .. import dates, render, report, verify
+from .. import dates, details, render, report, verify
 from .. import metadata as M
 from ..diffing import MOST, Matcher
 from ..document import ReadOnly, write_file
@@ -131,7 +132,7 @@ class Compare(QWidget):
                              max(0, ph - area.height()))
         p.save()
         p.setClipRect(area)
-        p.fillRect(area, QColor("white"))
+        p.fillRect(area, QColor(theme.PAPER))
         p.drawPixmap(round(x), round(y), self._picture(k, page, s))
         self._outline(p, k, page, s, round(x), round(y))
         # The page goes on above and below, so its lines fade out instead of being cut through.
@@ -140,7 +141,7 @@ class Compare(QWidget):
                                    y + ph > area.bottom() + 1)):
             if more:
                 fade = QLinearGradient(0, edge, 0, inner)
-                fade.setColorAt(0, QColor("white"))
+                fade.setColorAt(0, QColor(theme.PAPER))
                 fade.setColorAt(1, QColor(255, 255, 255, 0))
                 p.fillRect(QRectF(area.left(), min(edge, inner), area.width(), 14), fade)
         p.restore()
@@ -149,8 +150,9 @@ class Compare(QWidget):
 class _Difference(QTreeWidgetItem):
     """One row. There can be thousands, so each works out its text when it is looked at."""
 
-    def __init__(self, group, view, where, before, after, target, note):
+    def __init__(self, group, view, where, before, after, target, note, what=""):
         self.view, self.texts, self.note, self.html = view, (where, before, after), note, {}
+        self.what = what            # was done to something that is no text
         super().__init__(group)
         self.setData(0, ROLE, target)
         self.setTextAlignment(0, Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
@@ -162,12 +164,16 @@ class _Difference(QTreeWidgetItem):
             return (self.texts[column] or "").strip()
         if role == Qt.ItemDataRole.ToolTipRole:
             t = self.texts[column]
-            return "Not set" if t is None else tip(t)
+            return "Not in the file" if t is None else tip(t or self.what if column else t)
         return super().data(column, role)
 
     def _html(self, column) -> str:
         """Both texts apart in a wide window, or together in the first of the two columns."""
         side = ("before", "after")[column - 1] if self.view.wide else ""
+        if self.what:
+            about = f'<br><span class="muted">{escape(shorten(self.texts[2], 200))}</span>' \
+                if self.texts[2] else ""
+            return "" if side == "before" else escape(self.what) + about
         key = side, theme.c["ok"]
         if key not in self.html:
             note = f'<br><span class="muted">{self.note}</span>' if self.note else ""
@@ -181,7 +187,7 @@ class CheckView(QWidget):
         super().__init__(objectName="page")
         self.doc = self.steps = self.result = None
         self.other = None           # (name, bytes) of another PDF to compare with
-        self.mode, self.touch, self.seen, self.after = "same", True, None, b""
+        self.mode, self.touch, self.seen, self.after = "same", False, None, b""
         v = QVBoxLayout(self)
         v.setContentsMargins(28, 22, 28, 18)
         v.setSpacing(12)
@@ -220,14 +226,15 @@ class CheckView(QWidget):
             self.facts.addWidget(val, i, 1)
             self.names.append(name)
             self.values.append(val)
-        self.inside = [self.facts.itemAtPosition(i, k).widget() for i in (2, 3, 4) for k in (0, 1)]
+        self.inside = [self.facts.itemAtPosition(i, k).widget() for i in (2, 3) for k in (0, 1)]
+        self.earlier = [self.facts.itemAtPosition(4, k).widget() for k in (0, 1)]
 
         left = QWidget()
         lv = QVBoxLayout(left)
         lv.setContentsMargins(0, 0, 0, 0)
         lv.setSpacing(12)
         lv.addLayout(self.facts)
-        self.changes = tree(["Where", "Before", "After"], (1, 2))
+        self.changes = tree(["Where", "Before", "After"], (1, 2), rows=True)
         self.changes.setUniformRowHeights(False)
         self.changes.setItemDelegate(Rich(self.changes))
         self.changes.setAccessibleName("Differences")
@@ -300,6 +307,8 @@ class CheckView(QWidget):
         self.report_btn.setEnabled(False)
         for w in self.inside:       # two separate files share no numbering to compare
             w.setVisible(not self.other)
+        for w in self.earlier:      # comes up if there are some
+            w.hide()
         if not changed:
             self.summary.say("No changes yet. Edit some text or metadata and this page will show "
                              "exactly what is different from the file you opened.")
@@ -376,6 +385,9 @@ class CheckView(QWidget):
         count = self.doc.page_count
         n, add = len(r.objects_changed), len(r.objects_added)
         appended = self.mode == "append" and not self.other
+        older = details.earlier_versions(self.after)
+        for w in self.earlier:
+            w.setVisible(older > 0 and not self.other)
         data = ["Not compared, because the number of pages differs"] * 2 if not r.compared else [
             f"{count} page{'s' * (count != 1)} checked, nothing differs"
             + ("" if self.other else " outside your edits") if not looks else
@@ -387,22 +399,28 @@ class CheckView(QWidget):
             "Changes added at the end, original bytes untouched" if appended
             else "Same as the original" if r.same_order and r.same_keys
             else "Field added or removed" if r.same_order else "Order changed",
-            _versions(self.after.count(b"%%EOF") - 1) + (", with the one you opened" if appended
-                                                         else "")]
+            f"{older}{', with the one you opened' if appended else ''}"]
         for w, t in zip(self.values, data):
             w.setText(t)
         groups = {}
 
-        def add_row(group, where, before, after, target=None, note=""):
+        def add_row(group, where, before, after, target=None, note="", what=""):
             if group not in groups:
                 groups[group] = group_item(self.changes, group)
-            _Difference(groups[group], self, where, before, after, target, note)
+            _Difference(groups[group], self, where, before, after, target, note, what)
         for page, before, after in texts:
             add_row("Text", f"Page {page + 1}", before, after, (page, before, after))
         for s in () if self.other else self.doc.steps:
             if s.kind == "style":
                 add_row("Bold and italic", f"Page {s.page + 1}", s.before, s.after,
                         (s.page, s.before, s.after), s.label)
+        self.moved = []             # what was done to things rather than to words
+        for s in () if self.other else self.doc.steps:
+            if s.kind == "object" and not _reads(s, {p for p, *_ in texts}):
+                self.moved.append((s.page + 1, s.label, s.after))
+                _, _, y1, x0, x1, y0 = s.place[-6:]
+                add_row("Layout", f"Page {s.page + 1}", "", s.after, (s.page, (x0, y0, x1, y1)),
+                        what=s.label)
         for name, before, after, note in facts:
             add_row("Metadata", name, before, after, note=note)
         self.report_btn.setEnabled(True)
@@ -428,15 +446,18 @@ class CheckView(QWidget):
             self.summary.say("Nothing but your edits was found to be different, but not everything "
                              "could be checked. " + " ".join(r.unsure) + also, "warn")
         else:
-            self.summary.say("Only what you edited is different: the lines and fields below." + also,
-                             "ok")
+            where = " and ".join(filter(None, (texts and "lines", facts and "fields")))
+            where = "changes" if self.moved or not where else where
+            self.summary.say(f"Only what you edited is different: the {where} below." + also, "ok")
         first = next((g.child(0) for g in groups.values() if g.childCount()), None)
-        if first and texts:
+        if first and (texts or self.moved):
             self.changes.setCurrentItem(first)
 
     def _goto(self, it, _=None):
         target = it.data(0, ROLE) if it else None
-        if target:
+        if target and len(target) == 2:
+            self._show_page(*target)
+        elif target:
             page, before, after = target
             boxes = _merged(self.compare.boxes.get(page, []))
             line = _line_of(self.doc.page_text(page).lines, before, after, boxes)
@@ -453,6 +474,8 @@ class CheckView(QWidget):
         self.compare.set_page(i, box)
         self.whole.setEnabled(bool(box))
         self.page_label.setText(f"Page {i + 1} of {n}")
+        for w in (self.prev, self.page_label, self.next):
+            w.setVisible(n > 1)
         self.prev.setEnabled(i > 0)
         self.next.setEnabled(i < n - 1)
 
@@ -472,17 +495,20 @@ class CheckView(QWidget):
             [(n, w.text()) for n, w in zip(self.names, self.values) if not w.isHidden()],
             [(p + 1, a.strip(), b.strip()) for p, a, b in r.text_changes] if r.compared else None,
             [(name + (f" ({note[0].lower()}{note[1:]})" if note else ""),
-              *("Not set" if v is None else v for v in (a, b)))
+              *("Not in the file" if v is None else v for v in (a, b)))
              for name, a, b, note in self.fields] if self.fields or self.fields_known else None,
-            [*self.problems, *r.unsure], [] if self.other else r.objects_changed)
+            [*self.problems, *r.unsure], [] if self.other else r.objects_changed, self.moved)
         try:
             write_file(Path(path), html.encode())
         except OSError as exc:
             self.summary.say(f"The report was not saved. {reason(exc)}", "error")
 
 
-def _versions(n: int) -> str:
-    return "None" if n < 1 else str(n)
+def _reads(step, pages: set) -> bool:
+    """Whether what was done to lines of text or rows is seen in the list of changed words."""
+    how = getattr(step.again, "keywords", {})
+    return step.page in pages and (how.get("what", "").endswith("_row") or how.get("what") in (
+        "copy", "remove") and not how.get("args", {}).get("keys"))
 
 
 def _plain(text: str) -> str:
@@ -522,13 +548,31 @@ def _line_of(lines, before: str, after: str, boxes: list):
     return best and best[1]
 
 
+def _filled(polygon) -> float:
+    """The area inside an outline."""
+    points = [(p.x(), p.y()) for p in polygon]
+    return abs(sum(a * d - b * c for (a, b), (c, d) in zip(points, points[1:] + points[:1]))) / 2
+
+
 def _frames(boxes: list) -> QPainterPath:
     """Frames around boxes. Those of lines that nearly touch become one, clear of their text."""
     path = QPainterPath()
     path.setFillRule(Qt.FillRule.WindingFill)
     for a, b, c, d in boxes:
-        path.addRect(QRectF(a - 3, b - 3, c - a + 6, d - b + 6))
-    return path.simplified()
+        path.addRect(QRectF(a - 3, b - 3, c - a + 6, d - b + 6).normalized())
+    # Where rows have moved, their areas lie across each other. Only the outer edge says something.
+    around, areas = QPainterPath(), []
+    for polygon in sorted(path.simplified().toSubpathPolygons(), reverse=True,
+                          key=lambda p: p.boundingRect().width() * p.boundingRect().height()):
+        whole = polygon.boundingRect()
+        if not any(o.contains(whole.center()) for o in areas):
+            areas.append(QPainterPath())
+            if _filled(polygon) > 0.75 * whole.width() * whole.height():
+                areas[-1].addRect(whole)        # small notches would only distract
+            else:
+                areas[-1].addPolygon(polygon)
+            around.addPath(areas[-1])
+    return around
 
 
 def _together(box: tuple, boxes: list) -> tuple:

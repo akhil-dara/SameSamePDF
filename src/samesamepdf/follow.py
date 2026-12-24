@@ -12,7 +12,7 @@ from itertools import islice
 
 import pikepdf
 
-from .content import PAINT, EditError, Line, PageText, apply
+from .content import _CLIPS, _SPOTS, PAINT, EditError, Line, PageText, apply, fill_after, meet
 from .rawpdf import number, patch_dict
 
 _S = rb"[\x00\t\n\x0c\r ]"
@@ -21,6 +21,7 @@ _RECT = re.compile(rb"(?<![^\x00\t\n\x0c\r ])" + 4 * _N + rb"re(?![^\x00\t\n\x0c
 _STROKE = re.compile(rb"(?<![^\x00\t\n\x0c\r ])" + 2 * _N + rb"m" + _S + rb"++" + 2 * _N
                      + rb"l(?![^\x00\t\n\x0c\r ])")
 MOST_SHAPES = 50_000        # of one page that are looked at; the rest stay where they are
+LONGEST_BOX = 700           # bytes of a path that is a box, with round corners and all
 MOST_COMPARED = 500_000     # letters that all of them are held against, while somebody types
 _PATH = re.compile(rb"(?<![^\x00\t\n\x0c\r ])(?:re|[mlcvy])(?![^\x00\t\n\x0c\r ])")
 MARKUP = {"/Link": "link", "/Highlight": "highlight", "/Underline": "underline",
@@ -62,7 +63,7 @@ class Area:
 def _shapes(doc, pt: PageText) -> list[Shape]:
     if pt.shapes is None:
         pt.shapes, data = [], {}
-        for sid, start, end, ctm in pt.drawings:
+        for sid, start, end, ctm, *_ in pt.drawings:
             if sid not in data:
                 data[sid] = pt.data(doc, sid)
             pt.shapes += islice(_shapes_in(data[sid], sid, start, end, ctm),
@@ -88,6 +89,65 @@ def _shapes_in(data, sid, start, end, ctm):
             yield Shape(sid, tuple(m.span(k) for k in range(1, 5)), rect,
                         (m.start(), paint.end() if alone else m.end()), ctm,
                         ((x, y), (x + u, y + v) if rect else (u, v)))
+
+
+def filled(doc, pt: PageText) -> list[tuple]:
+    """(four corners on the page, colour, opacity, resources of its name) of the boxes that are
+    filled, in the order they are drawn."""
+    out, data = [], {}
+    for sid, start, end, ctm, fill, clip, alpha, res in pt.drawings:
+        if sid not in data:
+            data[sid] = pt.data(doc, sid)
+        text, at, seen, upright = data[sid], start, start, not (ctm[1] or ctm[2]) or not (ctm[0] or ctm[3])
+        for paint in PAINT.finditer(text, start, end):
+            a, b, at = at, paint.start(), paint.end()
+            fills, cuts = paint[0][:1] in b"fFbB", _CLIPS.search(text, a, b)
+            if not fills and not cuts:
+                continue
+            if fills:
+                fill, seen = fill_after(fill, text, seen, b), b
+            areas = []
+            for x0, y0, x1, y1 in _boxes_in(text, a, b):
+                corners = [apply(ctm, *p) for p in ((x0, y0), (x1, y0), (x1, y1), (x0, y1))]
+                if upright:
+                    xs, ys = zip(*corners)
+                    x0, y0, x1, y1 = box = meet(clip, (min(xs), min(ys), max(xs), max(ys)))
+                    areas.append(box)
+                    corners = (x0, y0), (x1, y0), (x1, y1), (x0, y1)
+                    if x0 >= x1 or y0 >= y1:
+                        continue
+                if fills and fill and alpha > 0.01:
+                    out.append((corners, fill, alpha, res))
+                    if len(out) == MOST_SHAPES:
+                        return out
+            if cuts and len(areas) == 1:
+                clip = areas[0]
+    return out
+
+
+def _boxes_in(data, start, end):
+    """(left, bottom, right, top) of the boxes in a path. They can have round corners."""
+    if data.find(b"re", start, end) >= 0:
+        for m in _RECT.finditer(data, start, end):
+            x, y, w, h = (number(m[k]) for k in range(1, 5))
+            yield min(x, x + w), min(y, y + h), max(x, x + w), max(y, y + h)
+        return
+    if end - start > LONGEST_BOX:
+        return
+    spots, straight = [], 0
+    for m in (*_SPOTS.finditer(data, start, end), None):
+        if (m is None or m[2] == b"m") and straight > 1:
+            xs, ys = zip(*spots)
+            yield min(xs), min(ys), max(xs), max(ys)
+        if m is None:
+            return
+        v = [number(n) for n in m[1].replace(b"\0", b" ").split()]
+        if m[2] == b"m":
+            spots, straight = [], 0
+        elif m[2] == b"l" and spots:
+            x, y = abs(v[-2] - spots[-1][0]), abs(v[-1] - spots[-1][1])
+            straight += 1 if min(x, y) <= 0.01 + 0.001 * max(x, y) else -100     # no box has slanted sides
+        spots.append((v[-2], v[-1]) if len(v) > 1 else (0.0, 0.0))
 
 
 def _areas(doc, pt: PageText) -> list[Area]:

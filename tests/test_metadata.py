@@ -1,12 +1,13 @@
 import io
 import json
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pikepdf
 import pytest
 from conftest import XMP, embedded, standard, with_xmp
 
-from samesamepdf import cli
+from samesamepdf import cli, dates
 from samesamepdf import metadata as M
 from samesamepdf.document import Document
 from samesamepdf.rawpdf import DamagedPdf, RawFile
@@ -46,6 +47,19 @@ def doc():
 
 def row(doc, key):
     return next(r for r in M.rows(M.read(doc)) if r.key == key)
+
+
+def informed(data: bytes, **info) -> bytes:
+    """The file with this document information and no other."""
+    out = io.BytesIO()
+    with pikepdf.open(io.BytesIO(data)) as pdf:
+        if info:
+            pdf.trailer.Info = pdf.make_indirect(
+                pikepdf.Dictionary(**{k: pikepdf.String(v) for k, v in info.items()}))
+        elif "/Info" in pdf.trailer:
+            del pdf.trailer["/Info"]
+        pdf.save(out)
+    return out.getvalue()
 
 
 def reopen(doc, **kw):
@@ -88,10 +102,56 @@ def test_nothing_is_stamped_on_the_file(doc):
     assert m.info_text()["ModDate"] == "D:20200102030405+05'30'"
 
 
+@pytest.mark.parametrize("mode", ["same", "append"])
+def test_saving_leaves_every_date_as_it_is(mode):
+    """Another date only ever comes from the user."""
+    d = Document(informed(with_xmp(standard()), Title="Old", ModDate="D:20261222170556+00'00'"))
+    before = M.read(d)
+    M.change(d, {"Title": "New"})
+    after = reopen(d, mode=mode)
+    assert after.info == {**before.info, "Title": M.encode_info("Title", "New")}
+    assert after.xmp_raw == before.xmp_raw
+
+
+def test_nothing_is_added_to_a_file_without_dates_or_metadata():
+    d = Document(informed(standard()))
+    assert not M.read(d).info
+    d.edit_text(0, 0, d.page_text(0).lines[0].text.replace("a", "e"))
+    for touch in (False, True):
+        m = reopen(d, touch_date=touch)
+        assert not m.info and m.xmp is None
+    M.set_field(d, row(d, "Title"), "Only this")
+    for touch in (False, True):
+        assert reopen(d, touch_date=touch).info_text() == {"Title": "Only this"}
+
+
+@pytest.mark.parametrize("old, new", [
+    ("D:20200102030405+00'00'", "D:20261223055434+00'00'"),
+    ("D:20200102030405Z", "D:20261223055434Z"),
+    ("D:20200102030405-08'00", "D:20261222215434-08'00"),
+    ("D:20200102030405", "D:20261223055434"), ("D:20200102", "D:20261223")])
+def test_a_date_set_by_saving_looks_like_the_one_before(old, new):
+    """In the time zone of the file: that of this computer has no place in it."""
+    d = Document(informed(standard(), ModDate=old))
+    M.change(d, {"Title": "New"})
+    now = datetime(2026, 12, 23, 11, 24, 34, tzinfo=timezone(timedelta(hours=5, minutes=30)))
+    assert M.read_pdf(d.output(touch_date=True, when=now)).info_text()["ModDate"] == new
+
+
+def test_a_typed_date_is_stored_the_way_the_file_does_it():
+    d = Document(informed(standard(), ModDate="D:20261222170556Z00'00'"))
+    r = row(d, "ModDate")
+    M.set_field(d, r, dates.read("21 December 2026, 17:05:56", M.date_before(M.read(d), r)))
+    assert reopen(d).info_text()["ModDate"] == "D:20261221170556Z00'00'"
+    r = row(d, "CreationDate")              # it has none, so the other date shows how
+    M.set_field(d, r, dates.read("20 December 2026, 08:00", M.date_before(M.read(d), r)))
+    assert reopen(d).info_text()["CreationDate"] == "D:20261220080000Z00'00'"
+
+
 def test_modified_date_policy(doc):
     M.change(doc, {"Title": "New"})
-    m = reopen(doc)
-    assert m.info_text()["ModDate"] > "D:2026"
+    m = reopen(doc, touch_date=True)
+    assert m.info_text()["ModDate"] > "D:2026" and m.info_text()["ModDate"].endswith("+05'30'")
     assert not next(r for r in M.rows(m) if r.key == "ModDate").conflict
     M.set_field(doc, row(doc, "ModDate"), "2021-05-06T07:08:09+05:30")
     m = reopen(doc)     # a date the user chose is kept
@@ -190,10 +250,11 @@ def test_scrub(doc):
 
 def test_strip_jpeg_keeps_colour_and_pixels():
     seg = lambda m, d: bytes([0xFF, m]) + (len(d) + 2).to_bytes(2, "big") + d  # noqa: E731
-    keep = seg(0xE0, b"JFIF"), seg(0xE2, b"ICC"), seg(0xEE, b"Adobe"), seg(0xDB, b"q")
+    keep = (seg(0xE0, b"JFIF\0\1\1\0\0\1\0\1\0\0"), seg(0xEE, b"Adobe\0d\0\0\0\0\1"),
+            seg(0xDB, b"q"))
     tail = seg(0xDA, b"s") + b"pixels\xff\xd9"
     dirty = b"\xff\xd8" + keep[0] + seg(0xE1, b"Exif GPS") + keep[1] + seg(0xFE, b"note") \
-        + keep[2] + keep[3] + tail
+        + seg(0xE2, b"MPF\0") + keep[2] + tail
     clean = b"\xff\xd8" + b"".join(keep) + tail
     assert M.strip_jpeg(dirty) == (clean, True)
     # A filler byte before the marker, and a second picture with camera data after the first.
@@ -251,7 +312,7 @@ def test_a_field_that_is_there_is_not_replaced_by_adding_it(doc):
 def test_adding_a_usual_field_works_like_editing_it(doc):
     M.remove_field(doc, row(doc, "Title"))
     M.add_field(doc, "Title", "New")
-    assert (row(doc, "Title").info, row(doc, "Title").xmp) == ("New", "New")
+    assert (row(doc, "Title").info, row(doc, "Title").xmp) == ("New", None)
     with pytest.raises(M.MetadataError, match="date"):
         M.add_field(doc, "CreationDate", "soon")
 
@@ -272,7 +333,7 @@ def test_a_saved_date_is_not_turned_back(doc, tmp_path):
     doc.save(path, touch_date=False)
     assert M.read_pdf(path.read_bytes()).info_text()["ModDate"] == "D:20200102030405+05'30'"
     M.change(doc, {"Title": "Two"})
-    doc.save(path)
+    doc.save(path, touch_date=True)
     saved = M.read_pdf(path.read_bytes())
     assert saved.info_text()["ModDate"] > "D:2026"
     M.change(doc, {"Title": "Three"})

@@ -8,6 +8,7 @@ from __future__ import annotations
 import bisect
 import re
 import zlib
+from collections import Counter
 from dataclasses import dataclass, field
 from itertools import islice
 
@@ -16,6 +17,7 @@ import pikepdf
 import pikepdf.settings
 
 WS = b"\x00\t\n\x0c\r "
+_APART = WS + b"()<>[]{}/%"             # what ends a word
 _SKIP = re.compile(rb"(?:[\x00\t\n\x0c\r ]++|%[^\r\n]*+)*+")
 _WORD = re.compile(rb"[^\x00\t\n\x0c\r ()<>\[\]{}/%]+")
 _NAME = re.compile(rb"/[^\x00\t\n\x0c\r ()<>\[\]{}/%]*")
@@ -36,6 +38,7 @@ MOST_STREAM = 256 << 20         # bytes that one stream may unpack to
 MOST_SLOW = 4 << 20             # bytes of a file that are unpacked one by one
 END = 1054                      # viewers look for the way into a file in this many last bytes
 _REFERENCE = re.compile(rb"(?<!\d)(\d+)[\x00\t\n\x0c\r ]+\d+[\x00\t\n\x0c\r ]+R(?![A-Za-z])")
+REFERENCE = re.compile(rb"(\d{1,10})[\x00\t\n\x0c\r ]{1,99}\d{1,5}[\x00\t\n\x0c\r ]{1,99}R(?!\w)")
 # An index can point into one long run of spaces again and again, so none is followed far.
 _OBJ = re.compile(rb"[\x00\t\n\x0c\r ]{0,99}(\d{1,20})[\x00\t\n\x0c\r ]{1,99}(\d{1,20})"
                   rb"[\x00\t\n\x0c\r ]{1,99}obj")
@@ -192,6 +195,8 @@ def take(stream, most: int) -> bytes:
         if "limit" in str(exc) or "limit" in str(exc.__cause__):
             raise TooLarge("a stream that is far too large") from exc
         raise
+    except UnicodeDecodeError as exc:       # the message quotes a byte of the file
+        raise DamagedPdf("a stream that cannot be unpacked") from exc
     if len(data) > most:
         raise TooLarge("a stream that is far too large")
     return data
@@ -295,14 +300,26 @@ def patch_dict(raw: bytes, changes: dict[bytes, bytes | None]) -> bytes:
     return splice(raw, edits)
 
 
-def splice(data: bytes, edits) -> bytes:
+def splice(data: bytes, edits, words: bool = False) -> bytes:
+    """data with these parts replaced, given as (start, end, new bytes).
+
+    words: each part is made of whole words, as in the content of a page. "cm/Im1 Do" needs no
+    space, but "cm" and a "q" in place of the picture would be read as one word.
+    """
     out, pos = [], 0
     for s, e, new in sorted(edits, key=lambda x: (x[0], x[1])):
         if s < pos:
             raise ValueError("overlapping edits")
+        if words and s == e and not new:
+            continue
         out += (data[pos:s], new)
         pos = e
     out.append(data[pos:])
+    if words:
+        out = [part for part in out if part]
+        for k in range(len(out) - 1, 0, -1):
+            if out[k - 1][-1] not in _APART and out[k][0] not in _APART:
+                out.insert(k, b" ")
     return b"".join(out)
 
 
@@ -395,12 +412,14 @@ class RawFile:
     def __init__(self, data: bytes):
         self.data = data
         self.sections: list[Section] = []
+        self._parts: list[list[Section]] = []       # those that were written together
         # num -> ("n", offset, gen) or ("c", container, index)
         self.entries: dict[int, tuple] = {}
         self.missing: set[int] = set()      # in the index, but not in the file; nothing uses them
         self._objstm: dict[int, tuple[bytes, list]] = {}
         self._spans: dict[int, dict] = {}
         self._starts: list[int] = []        # of the objects, once they are known
+        self._homes: list | None = None     # (where it starts, number) of each object, in order
         self._room = MOST_STRUCTURE         # what else packed objects may unpack to
         self._slow = MOST_SLOW
         self._most = len(data) + 100_000    # objects that a file of this size can hold
@@ -411,6 +430,31 @@ class RawFile:
             raise
         except (ValueError, IndexError, AttributeError, TypeError, RecursionError) as exc:
             raise DamagedPdf(str(exc)) from exc
+
+    @property
+    def version(self) -> str:
+        """The PDF version in the first line, or nothing if that is not a usual one."""
+        m = re.match(rb"%PDF-(\d\.\d)(?![\d.])", self.data)
+        return m[1].decode() if m else ""
+
+    def older_states(self) -> int:
+        """How many times a later part of the file replaced or removed what an earlier one has.
+
+        A second part alone says nothing: a file made for fast web view has two that belong
+        together, and Word ends each file with an empty one.
+        """
+        known, times = {}, 0
+        for part in reversed(self._parts):
+            mine = {}
+            for s in reversed(part):        # what the table leaves open, the stream beside it says
+                mine.update((n, e) for n, e in self._rows(s) if e or n not in mine)
+            times += any(n in known and known[n] != e for n, e in mine.items())
+            for n, e in mine.items():
+                if e:
+                    known[n] = e
+                else:
+                    known.pop(n, None)
+        return times
 
     # -- loading
 
@@ -438,6 +482,7 @@ class RawFile:
                 seen.add(int(hybrid.value))
                 group.append(self._section(int(hybrid.value)))
                 self.sections.append(group[1])
+            self._parts.append(group)
             new_free = set()
             for s in group:
                 for num, entry in self._rows(s):
@@ -616,6 +661,42 @@ class RawFile:
         s, t = self._spans[home][num]
         return content[s:t]
 
+    def mentions(self, wanted: set) -> Counter:
+        """How often the file refers to some objects.
+
+        What an older state of the file left behind does not count, and neither do bytes in the
+        data of a stream that happen to look like that.
+        """
+        out = Counter(num for m in REFERENCE.finditer(self.data)
+                      if (num := int(m[1])) in wanted and self._in_use(m.start()))
+        for home in {e[1] for e in self.entries.values() if e[0] == "c"}:
+            content, table = self.container(home)
+            found = [m for m in REFERENCE.finditer(content) if int(m[1]) in wanted]
+            if found:
+                mine = sorted((s, t) for n, s, t in table if self.entries.get(n, ())[:2] == ("c", home))
+                for m in found:
+                    k = bisect.bisect_right(mine, (m.start(), len(content))) - 1
+                    out[int(m[1])] += k >= 0 and m.start() < mine[k][1]
+        for s in self.sections:
+            out.update(num for m in REFERENCE.finditer(self.data, s.trailer.start, s.trailer.end)
+                       if (num := int(m[1])) in wanted)
+        return out
+
+    def _in_use(self, at: int) -> bool:
+        """Whether something in the file belongs to an object of its newest state."""
+        if self._homes is None:
+            self._homes = sorted((e[1], n) for n, e in self.entries.items() if e[0] == "n")
+        k = bisect.bisect_right(self._homes, (at, MOST_OBJECTS)) - 1
+        if k < 0:
+            return False
+        start, num = self._homes[k]
+        try:
+            obj = self.object(num)
+        except DamagedPdf:
+            return True         # it cannot be told
+        at -= _OBJ.match(self.data, start).end()
+        return at < (obj.stream[0] if obj.stream else len(obj.body))
+
     def container(self, num: int):
         """Decoded object stream and its [(num, start, end)] table."""
         if num not in self._objstm:
@@ -679,17 +760,22 @@ def _stream_start(d: bytes, pos: int) -> int:
 
 # -------------------------------------------------------------------- writing
 
+VERSION = 5, 8          # where the first line of a file, %PDF-1.7, has it
+
+
 @dataclass(frozen=True)
 class Changes:
-    """Edits to a file: replaced or new object bodies, plus trailer keys."""
+    """Edits to a file: replaced or new object bodies, trailer keys and the PDF version."""
     objects: dict = field(default_factory=dict)   # num -> body bytes
     trailer: dict = field(default_factory=dict)   # key -> bytes
+    version: str = ""       # what the first line of the file says instead, such as 1.7
 
     def __bool__(self):
-        return bool(self.objects or self.trailer)
+        return bool(self.objects or self.trailer or self.version)
 
-    def with_(self, objects=None, trailer=None) -> Changes:
-        return Changes({**self.objects, **(objects or {})}, {**self.trailer, **(trailer or {})})
+    def with_(self, objects=None, trailer=None, version: str | None = None) -> Changes:
+        return Changes({**self.objects, **(objects or {})}, {**self.trailer, **(trailer or {})},
+                       self.version if version is None else version)
 
 
 def _wrap(num: int, gen: int, body: bytes) -> bytes:
@@ -698,10 +784,15 @@ def _wrap(num: int, gen: int, body: bytes) -> bytes:
 
 
 def write_incremental(raw: RawFile, ch: Changes) -> bytes:
-    """Append the changes as a new revision. The original bytes stay a prefix."""
+    """Append the changes as a new revision. The original bytes stay a prefix.
+
+    Only another version in the first line would change one of them. It is as long as the old one.
+    """
     if not ch:
         return raw.data
     out = bytearray(raw.data)
+    if ch.version:
+        out[slice(*VERSION)] = ch.version.encode()
     if out[-1:] not in (b"\n", b"\r"):
         out += b"\n"
     rows = {}
@@ -760,6 +851,8 @@ def write_in_place(raw: RawFile, ch: Changes) -> bytes:
     if not ch:
         return raw.data
     fixed, fresh, packed = [], {}, {}
+    if ch.version:
+        fixed.append((*VERSION, ch.version.encode()))
     for num, body in ch.objects.items():
         e = raw.entries.get(num)
         if e is None:

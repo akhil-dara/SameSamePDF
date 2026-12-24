@@ -22,8 +22,10 @@ from PySide6.QtWidgets import QAbstractScrollArea, QApplication, QLineEdit
 
 from .. import render
 from . import theme
+from .picker import Picker
 
 GAP, MARGIN, PT = 18, 28, 96 / 72
+PICTURES = (".jpg", ".jpeg", ".png", ".gif", ".bmp", ".tif", ".tiff", ".webp")
 MOST_KEPT = 2 * render.MOST_PIXELS      # in the pictures of all pages; half a gigabyte
 
 
@@ -160,6 +162,7 @@ class Canvas(QAbstractScrollArea):
     placed = Signal()                       # the edited line moved on screen
     emptyPressed = Signal()
     boxPressed = Signal(str)                # a form box, a stamp or a scan, which cannot be edited
+    pictureDropped = Signal(object, str)    # (page, picture) or None, and the file
     pageChanged = Signal(int)
     zoomChanged = Signal(float)
 
@@ -190,11 +193,14 @@ class Canvas(QAbstractScrollArea):
         self.hits: dict = {}                # page -> matches of a search
         self.hit_now = None                 # the match being looked at
         self.flash = None                   # (page, line) pointed out for a moment
+        self.flash_box = None               # (page, area) of something else, likewise
         self.flash_timer = QTimer(self, singleShot=True, interval=1600, timeout=self._unflash)
         self.old_view, self.old_pages, self.showing_old = None, OrderedDict(), False
         self.by_key = False
         self.blink = QTimer(self, interval=530, timeout=self._blink)
         self.caret_on = True
+        self.picker = Picker(self)
+        self.setAcceptDrops(True)
         self.verticalScrollBar().valueChanged.connect(self._scrolled)
         self.horizontalScrollBar().valueChanged.connect(lambda _: self._place())
 
@@ -202,6 +208,7 @@ class Canvas(QAbstractScrollArea):
 
     def set_document(self, doc):
         self.set_active(None)
+        self.picker.forget()
         self.doc, self.hover, self.hits, self.hit_now, self.flash = doc, None, {}, None, None
         self.sizes = []
         if self.old_view:
@@ -217,7 +224,9 @@ class Canvas(QAbstractScrollArea):
         self.boxes.clear()
         self.others.clear()
         self.pages.clear()
-        self.preview = self.draft = None
+        self.preview = self.draft = self.hover = self.picker.hover = None
+        self.picker.stop()
+        self.picker.read_ahead.start()
         old, self.view = self.view, render.open_pdf(self.doc.data) if self.doc else None
         if old:
             old.close()
@@ -251,8 +260,20 @@ class Canvas(QAbstractScrollArea):
             self.flash_timer.start()
         self.viewport().update()
 
+    def point_at(self, page: int, place: tuple):
+        """Scroll to where something on a page was changed and mark it for a moment."""
+        _, _, y1, x0, x1, y0 = place
+        self.flash_box = page, (x0, y0, x1, y1)
+        r = self.picker.rect((x0, y0, x1, y1), page)
+        view = QRectF(self.viewport().rect()).adjusted(0, 24, 0, -24)
+        if r.top() < view.top() or r.bottom() > view.bottom():
+            bar = self.verticalScrollBar()
+            bar.setValue(int(bar.value() + min(r.top() - 80, r.center().y() - view.center().y())))
+        self.flash_timer.start()
+        self.viewport().update()
+
     def _unflash(self):
-        self.flash = None
+        self.flash = self.flash_box = None
         self.viewport().update()
 
     def drawn(self):
@@ -299,6 +320,12 @@ class Canvas(QAbstractScrollArea):
     @property
     def scale(self) -> float:
         return self.zoom * PT
+
+    def begin_with(self, zoom: str):
+        """The zoom of the next document: width, page or a number."""
+        self.fit = zoom if zoom in ("width", "page") else ""
+        if not self.fit:
+            self.zoom = max(0.2, min(6.0, float(zoom)))
 
     def set_zoom(self, zoom: float | str | None, at: QPointF | None = None):
         """Zoom to a factor, None to fit the page width or "page" to fit all of the page.
@@ -491,7 +518,7 @@ class Canvas(QAbstractScrollArea):
         self.caret, self.anchor, self.caret_on = caret, anchor, True
         if self.active and self.view:
             bar, x = self.horizontalScrollBar(), self._caret_line().x1()
-            if x < 24:
+            if x < 4:           # nothing moves for what can be seen already
                 bar.setValue(int(bar.value() + x - 80))
             elif x > self.viewport().width() - 24:
                 bar.setValue(int(bar.value() + x - self.viewport().width() + 80))
@@ -521,7 +548,7 @@ class Canvas(QAbstractScrollArea):
         o, r = self.origin(page), self.devicePixelRatioF()
         im = self._pixmap(page).toImage()
         x, y = int((at.x() - o.x()) * r), int((at.y() - o.y()) * r)
-        self.paper = im.pixelColor(x, y) if im.rect().contains(x, y) else QColor("white")
+        self.paper = im.pixelColor(x, y) if im.rect().contains(x, y) else QColor(theme.PAPER)
         self._changed()
 
     def _changed(self):
@@ -543,6 +570,8 @@ class Canvas(QAbstractScrollArea):
 
     def _place(self):
         """Keep the text box on the line, so Windows knows where typing happens."""
+        if self.picker.things and self.view:
+            self.placed.emit()
         if self.active and self.view:
             box = self.area().toRect()
             self.field.setGeometry(box)
@@ -564,7 +593,7 @@ class Canvas(QAbstractScrollArea):
             line = self.doc.page_text(page).lines[index]
             e = line.edges()
             a, b = (self.spot(page, line, e[min(k, len(e) - 1)]).x() for k in (start, end or start))
-            if min(a, b) < 24 or max(a, b) > wide - 24:
+            if min(a, b) < 4 or max(a, b) > wide - 4:
                 bar.setValue(int(bar.value() + min(a, b) - min(80, wide / 4)))
         bar, top = self.verticalScrollBar(), self.tops[page]
         if top + y0 < bar.value() + room:
@@ -635,7 +664,7 @@ class Canvas(QAbstractScrollArea):
         p.translate(a)
         p.rotate(math.degrees(math.atan2(b.y() - a.y(), b.x() - a.x())))
         p.setFont(self._draft_font(ln))
-        plain = QColor("#17211F" if self.paper.lightness() > 110 else "#FFFFFF")
+        plain = QColor(theme.LIGHT["text"] if self.paper.lightness() > 110 else theme.PAPER)
         for k, ch in enumerate(text[:len(e) - 1]):
             x, w = (e[k] - ln.x0) * self.scale, (e[k + 1] - e[k]) * self.scale
             wrong = ch in letters
@@ -683,7 +712,8 @@ class Canvas(QAbstractScrollArea):
             if self.showing_old:
                 p.drawPixmap(o, self._old_pixmap(page))
                 continue
-            p.drawPixmap(o, self._pixmap(page))
+            if not self.picker.paint_page(p, page, o):
+                p.drawPixmap(o, self._pixmap(page))
             if self.preview and page == self.active[0]:
                 top, pic = self._strip()
                 p.drawPixmap(o + QPointF(0, top), pic)
@@ -699,13 +729,15 @@ class Canvas(QAbstractScrollArea):
             return
         seen = set(self._visible())
         found = ((m, piece) for i in seen for m in self.hits.get(i, ()) for piece in m.pieces)
+        mark = QColor(theme.MARK)
         for m, (index, a, b) in found:
             page = m.page
             if (page, index) != self.active:
                 ln = self.doc.page_text(page).lines[index]
                 e, now = ln.edges(), m == self.hit_now
-                p.setPen(QPen(QColor("#8A5A00"), 1.5) if now else Qt.PenStyle.NoPen)
-                p.setBrush(QColor(224, 168, 0, 110 if now else 70))
+                mark.setAlpha(110 if now else 70)
+                p.setPen(QPen(QColor(theme.FOUND), 1.5) if now else Qt.PenStyle.NoPen)
+                p.setBrush(mark)
                 p.drawPolygon(self.quad(page, ln, e[min(a, len(e) - 1)], e[min(b, len(e) - 1)],
                                         1 if now else 0))
         if self.flash and self.flash[0] in seen and self.flash != self.active:
@@ -713,8 +745,13 @@ class Canvas(QAbstractScrollArea):
             p.setPen(QPen(accent, 1.5))
             p.setBrush(QColor(accent.red(), accent.green(), accent.blue(), 36))
             p.drawPolygon(self.quad(self.flash[0], ln, ln.x0, ln.x1, 3))
+        if self.flash_box and self.flash_box[0] in seen:
+            p.setPen(QPen(accent, 1.5))
+            p.setBrush(QColor(accent.red(), accent.green(), accent.blue(), 36))
+            p.drawRect(self.picker.rect(self.flash_box[1], self.flash_box[0]).adjusted(-3, -3, 3, 3))
+        self.picker.paint(p, seen)
         ln = self.line()
-        if not ln and self.by_key and self.hasFocus():
+        if not ln and self.by_key and self.hasFocus() and not self.picker.things:
             p.setPen(QPen(QColor(theme.c["accent"]), 2))
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawRect(self.viewport().rect().adjusted(1, 1, -1, -1))
@@ -785,23 +822,43 @@ class Canvas(QAbstractScrollArea):
         if page != self.current:
             self.current = page
             self.pageChanged.emit(page)
+            self.picker.read_ahead.start()
         self._place()
+        self.picker.follow()
         self.viewport().update()
 
     def mouseMoveEvent(self, e):
         if self.dragging and self.line():
             self.lineDragged.emit(self.position(self.active[0], self.line(), e.position()))
             return
-        hover = self.hit(e.position())
-        if hover != self.hover:
-            self.hover = hover
-            self.viewport().setCursor(Qt.CursorShape.IBeamCursor if hover
-                                      else Qt.CursorShape.ArrowCursor)
+        if self.picker.drag(e.position(), e.modifiers()):
+            return
+        self._point_at(e.position())
+
+    def _point_at(self, pos: QPointF):
+        """Mark what a click would go to: a line that is hit exactly, text, or another thing."""
+        thing = None if self.picker.on_rim(pos) else self.picker.before_text(pos)
+        hover = None if thing else self.hit(pos)
+        thing = thing or (None if hover or self._scanned(pos) else self.picker.hit(pos))
+        old = self.picker.hover
+        if hover != self.hover or (old and old[1]) is not (thing and thing[1]):
+            self.hover, self.picker.hover = hover, thing
             self.viewport().update()
+        cursor = self.picker.cursor(pos)
+        self.viewport().setCursor(cursor if cursor is not None else Qt.CursorShape.IBeamCursor
+                                  if hover else Qt.CursorShape.ArrowCursor)
 
     def leaveEvent(self, _):
-        self.hover = None
+        self.hover = self.picker.hover = None
         self.viewport().update()
+
+    def _scanned(self, pos: QPointF) -> bool:
+        """Whether a click is for words of a scan, to say why they stay, not for its picture.
+
+        A right-click and F7 still select the picture.
+        """
+        return not self.picker.things and bool(self.hit(pos, pictured=True)) \
+            and not self.picker.before_text(pos)
 
     def _target(self, pos: QPointF):
         """((page, line number), line) at a viewport position."""
@@ -816,11 +873,16 @@ class Canvas(QAbstractScrollArea):
     def mousePressEvent(self, e):
         if e.button() != Qt.MouseButton.LeftButton:
             return
+        if self.view and not self._scanned(e.position()) \
+                and self.picker.press(e.position(), e.modifiers()):
+            return
         target, line = self._target(e.position())
         if not target:
             self.emptyPressed.emit()
             if kind := self._other(e.position()):
                 self.boxPressed.emit(kind)
+            elif not self.active:
+                self.picker.band_from(e.position())
             return
         third = self.pressed.isValid() and self.pressed.elapsed() < QApplication.doubleClickInterval()
         self.pressed.invalidate()
@@ -831,7 +893,10 @@ class Canvas(QAbstractScrollArea):
 
     def mouseDoubleClickEvent(self, e):
         target, line = self._target(e.position())
-        if e.button() == Qt.MouseButton.LeftButton and target:
+        if e.button() == Qt.MouseButton.LeftButton and self.picker.things:
+            self.picker.start = None
+            self.picker.wanted.emit("edit" if self.picker.text else "replace")
+        elif e.button() == Qt.MouseButton.LeftButton and target:
             self.pressed.start()
             self.dragging = False
             self.linePressed.emit(*target, self.position(target[0], line, e.position(), True),
@@ -839,7 +904,28 @@ class Canvas(QAbstractScrollArea):
 
     def contextMenuEvent(self, e):
         pos = QPointF(self.viewport().mapFromGlobal(e.globalPos()))
+        picker = self.picker
+        by_key = e.reason() == e.Reason.Keyboard
+        picker.settle()
+        over = None if by_key else picker.before_text(pos)
+        target = None if over else self._target(pos)[0]
+        over = over or (None if by_key or target else picker.hit(pos))
+        if picker.things:
+            # What is under the pointer counts, not what else is selected around it.
+            under = over or target and (target[0], picker.line_of_text(*target))
+            mine = under[0] == picker.page and any(under[1].same(t) for t in picker.things) \
+                if under else picker.area().adjusted(-4, -4, 4, 4).contains(pos)
+            if by_key or mine:
+                picker.menuWanted.emit(e.globalPos())
+                return
+        if not by_key and not target and picker.press(pos, Qt.KeyboardModifier.NoModifier) \
+                and picker.things:
+            picker.start = None
+            picker.menuWanted.emit(e.globalPos())
+            return
         target, line = self._target(pos)
+        if target:
+            picker.clear()
         if target and target != self.active:
             self.linePressed.emit(*target, self.position(target[0], line, pos), "")
         if target and self.active == target:
@@ -861,8 +947,18 @@ class Canvas(QAbstractScrollArea):
             return False
         return True
 
+    def focusNextPrevChild(self, _):
+        return not self.picker.things and super().focusNextPrevChild(_)
+
     def keyPressEvent(self, e):
-        if self.view and e.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_F2):
+        if self.view and self.picker.key(e):
+            pass
+        elif self.view and e.key() == Qt.Key.Key_F7:
+            self.emptyPressed.emit()
+            if not self.active and not self.picker.next(
+                    -1 if e.modifiers() & Qt.KeyboardModifier.ShiftModifier else 1):
+                self.boxPressed.emit("nothing")
+        elif self.view and e.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_F2):
             if self.active:
                 self.field.setFocus()
             else:
@@ -877,8 +973,38 @@ class Canvas(QAbstractScrollArea):
                 self.typedNowhere.emit()
             super().keyPressEvent(e)
 
-    def mouseReleaseEvent(self, _):
+    def mouseReleaseEvent(self, e):
         self.dragging = False
+        if self.view and self.picker.release(e.modifiers()):
+            self._point_at(e.position())
+
+    # -- a picture file from the desktop goes in the place of the one it is dropped on
+
+    @staticmethod
+    def _picture_file(e) -> str:
+        files = [u.toLocalFile() for u in e.mimeData().urls()] if e.mimeData().hasUrls() else []
+        return files[0] if len(files) == 1 and files[0].lower().endswith(PICTURES) else ""
+
+    def dragEnterEvent(self, e):
+        if self.view and self.picker.on and self._picture_file(e):
+            e.acceptProposedAction()
+        else:
+            e.ignore()          # the window opens other files
+
+    def dragMoveEvent(self, e):
+        self.hover, self.picker.hover = None, self.picker.hit(e.position(), "picture")
+        self.viewport().update()
+        e.setAccepted(bool(self.picker.hover))
+
+    def dragLeaveEvent(self, _):
+        self.picker.hover = None
+        self.viewport().update()
+
+    def dropEvent(self, e):
+        if found := self.picker.hit(e.position(), "picture"):
+            e.acceptProposedAction()
+            self.picker.hover = None
+            self.pictureDropped.emit(found, self._picture_file(e))
 
     def wheelEvent(self, e):
         if e.modifiers() & Qt.KeyboardModifier.ControlModifier:

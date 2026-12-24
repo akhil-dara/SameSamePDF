@@ -7,12 +7,17 @@ from __future__ import annotations
 
 import re
 import statistics
+from bisect import bisect_left
 from collections import Counter
 
+import numpy as np
+import pikepdf
+
 from . import edit, follow
-from .content import Char, Line
+from .content import Char, Line, clean_name
 from .content import apply as moved
 from .edit import EditError
+from .rawpdf import number
 
 BULLET = re.compile(r"^\s*([•‣◦▪●○■□–—*·\uf0b7\uf0a7-]\s|\(?[0-9a-zA-Z]{1,3}[.)]\s)")
 NEAR = 0.8      # points within which two edges count as aligned
@@ -26,6 +31,8 @@ _ENDINGS = ("al at ate abl able ably ant ance ancy ar ary ed en ence ency ent er
             "ly ment ness or ory ous s ship some sion tion tive ty ual ur ure ward wise y th ling let "
             "dom").split()
 ENDING = re.compile("(?:" + "|".join(sorted(_ENDINGS, key=len, reverse=True)) + ")+")
+MOST_BETWEEN = 2_000        # drawn lines that are looked at between two lines of text
+MOST_BEHIND = 100           # boxes behind two lines, one on the other
 LONGEST = 30                # letters of a word that is worth taking apart
 # Behind these a hyphen stands for the rest of a word, as in “pre- and postwar”.
 SUSPENDED = frozenset("and or nor to und oder bis et ou y o e".split())
@@ -127,7 +134,146 @@ def _follows(a: Line, b: Line, right: float, lines: list[Line]) -> bool:
            and 0 <= b.x0 - o.x1 < 3 * size for o in lines):
         return False            # a bullet or number stands in front of b
     # A line that could have held the next word was ended on purpose.
-    return edit._ink(a)[1] + _gap(a) + _words(b.chars, _main_op(b).em)[0][2] > right
+    return edit._ink(a)[1] + _gap(a) + _words(b.chars, _main_op(b).em)[0][2] > right \
+        and not _ruled_off(a, b, size) and not _on_other_ground(a, b, size)
+
+
+def _ruled_off(a: Line, b: Line, size: float) -> bool:
+    """Whether a drawn line runs between two lines of text, as between the rows of a table."""
+    (left, right), flats = edit._ink(a), _flat_lines(a) if a.tags else []
+    start = bisect_left(flats, (b.base + 0.5 * size,))
+    for low, high, x0, x1 in flats[start:start + MOST_BETWEEN]:
+        if low >= a.base:
+            break
+        if high - low <= max(2, 0.15 * size) and high < a.base \
+                and x0 <= left + size and x1 >= right - size and (
+                    low < a.base - 0.35 * size          # otherwise it can be an underline
+                    or x0 < left - 0.2 * size and x1 > right + 0.2 * size):
+            return True
+    return False
+
+
+def _on_other_ground(a: Line, b: Line, size: float) -> bool:
+    """Whether the background that a reader sees changes between two lines, as between rows of a table."""
+    places, looks = _grounds(a) if a.tags else ((), ())
+    if not looks:
+        return False
+    at = {a: a.base + 0.3 * size, b: b.base + 0.3 * size}
+    top, foot = at[a], at[b]
+    near = (places[:, 2] < top) & (places[:, 3] > foot) & (places[:, 1] > min(a.x0, b.x0)) & (
+        places[:, 0] < max(a.x0, b.x0) + size)
+
+    def counts(k):
+        """Whether a box lies behind the lines, and not only behind some words of them."""
+        x0, x1, low, high = places[k]
+        for ln in [ln for ln, y in at.items() if low < y < high] or at:
+            left, right = edit._ink(ln)
+            if x0 > left + 0.1 * size or x1 < left + 0.6 * (right - left) or _marks_words(ln, k, size):
+                return False
+        return True
+    behind = [k for k in np.flatnonzero(near)[-MOST_BEHIND:] if counts(k)]
+    edges = sorted({foot, top, *(y for k in behind for y in places[k][2:] if foot < y < top)})
+    heights = [foot, *((y + z) / 2 for y, z in zip(edges, edges[1:]) if z - y > 0.7)]
+
+    def ground(y):
+        seen = (1.0, 1.0, 1.0)      # the paper
+        for k in behind:
+            colour, alpha = looks[k]
+            if places[k][2] < y < places[k][3]:
+                both = isinstance(colour, tuple) and isinstance(seen, tuple)
+                seen = colour if alpha > 0.99 else tuple(
+                    alpha * v + (1 - alpha) * w for v, w in zip(colour, seen)) if both else hash((colour, alpha, seen))
+        return seen
+    here = ground(top) if behind else None
+    return any(not _looks_alike(here, ground(y)) for y in heights) if behind else False
+
+
+def _looks_alike(a, b) -> bool:
+    """Whether two colours are so close that nobody tells them apart, as two strips of a gradient."""
+    if isinstance(a, tuple) and isinstance(b, tuple):
+        return max(abs(v - w) for v, w in zip(a, b)) < 0.012
+    return a == b
+
+
+def _marks_words(line: Line, k: int, size: float) -> bool:
+    """Whether a box was drawn for some words, as with a marker pen, and not for a cell of a table."""
+    places, looks = _grounds(line)
+    (x0, x1, low, high), (left, right) = places[k], edit._ink(line)
+    ends = (c.x1 for c, after in zip(line.chars, [*line.chars[1:], None])
+            if not c.text.isspace() and (after is None or after.text.isspace()))
+    if x0 < left - 0.2 * size or not any(-0.2 * size < x1 - e < 0.45 * size for e in ends):
+        return False
+    # The next cell of the row has the same background.
+    beside = (abs(places[:, 2] - low) < 0.5) & (abs(places[:, 3] - high) < 0.5) & (
+        (places[:, 0] > right - 0.2 * size) | (places[:, 1] < left + 0.2 * size))
+    return not any(looks[n] == looks[k] for n in np.flatnonzero(beside)[:MOST_BEHIND])
+
+
+def _grounds(line: Line) -> tuple:
+    """The filled boxes on the page as they lie for some text, the uppermost last: an array of
+    (left, right, bottom, top), and (colour, opacity) of each."""
+    known, angle = line.tags.grounds, round(line.angle, 2)
+    if angle not in known:
+        if len(known) > 3:
+            return np.empty((0, 4)), []
+        axes, places, looks, colours = follow._Axes(line.angle), [], [], {}
+        for points, fill, alpha, res in line.tags.filled():
+            x0, x1, low, high = follow._span(axes, points)
+            if high - low > 4:              # others are lines
+                key = fill, id(res)
+                if key not in colours:
+                    colours[key] = _colour(fill, res)
+                places.append((x0, x1, low, high))
+                looks.append((colours[key], alpha))
+        known[angle] = np.array(places, float).reshape(-1, 4), looks
+    return known[angle]
+
+
+def _colour(fill: bytes, res) -> tuple | bytes:
+    """Red, green and blue of a colour, or what sets it if that does not say how it looks."""
+    kind, _, rest = fill.rpartition(b" cs")
+    *values, how = rest.split() or [b""]
+    v = [min(1.0, max(0.0, number(x))) for x in values]
+    parts = {b"g": 1, b"rg": 3, b"k": 4}.get(how)
+    if parts is None:
+        parts = _parts(kind.strip(), res)
+        if parts and not v:
+            return 0.0, 0.0, 0.0            # what a kind of colour begins with
+    if parts == 0 and v and max(v) < 0.005:
+        return 1.0, 1.0, 1.0                # no ink
+    if not parts or len(v) != parts:
+        return fill
+    if parts == 4:
+        return tuple((1 - c) * (1 - v[3]) for c in v[:3])
+    return tuple(v * 3 if parts == 1 else v)
+
+
+def _parts(kind: bytes, res) -> int | None:
+    """How many numbers make up a colour of some kind: 1 for grey, 3 or 4. 0 stands for inks of
+    their own, None for anything else."""
+    usual = {"/DeviceGray": 1, "/CalGray": 1, "/DeviceRGB": 3, "/CalRGB": 3, "/DeviceCMYK": 4,
+             "/Separation": 0, "/DeviceN": 0}
+    name = clean_name(kind)
+    if name in usual or res is None:
+        return usual.get(name)
+    try:
+        space = res["/ColorSpace"][name]
+        first = str(space[0]) if isinstance(space, pikepdf.Array) else str(space)
+        return int(space[1].N) if first == "/ICCBased" else usual.get(first)
+    except (pikepdf.PdfError, AttributeError, KeyError, IndexError, TypeError, ValueError):
+        return None
+
+
+def _flat_lines(line: Line) -> list[tuple]:
+    """(bottom, top, left, right) of the lines drawn on the page that lie flat for some text."""
+    known, angle = line.tags.flats, round(line.angle, 2)
+    if angle not in known:
+        if len(known) > 3:
+            return []               # no table is written in so many directions
+        axes = follow._Axes(line.angle)
+        spans = (follow._span(axes, [moved(s.ctm, *p) for p in s.points]) for s in line.tags.drawn())
+        known[angle] = sorted((low, high, x0, x1) for x0, x1, low, high in spans if high - low < 40)
+    return known[angle]
 
 
 def _beside(line: Line, right: float, lines: list[Line]) -> Line | None:

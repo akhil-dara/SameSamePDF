@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import io
+import logging
 import os
 import re
 import struct
@@ -26,6 +27,9 @@ from fontTools.ttLib.tables._g_l_y_f import Glyph
 
 from . import render
 from .rawpdf import DamagedPdf, decode_string, next_token, take
+
+# What it remarks on the tables of a font would only fill the command line.
+logging.getLogger("fontTools").setLevel(logging.ERROR)
 
 # No real font comes near these. A small file can ask for far more than the computer has.
 MOST_CODES = 1_000_000      # in one character map
@@ -986,7 +990,9 @@ class FontCache:
         self.full: dict = {}    # fonts that there was no room for
 
     def get(self, obj) -> Font | None:
-        key = obj.objgen if obj.is_indirect else id(obj)
+        # A font that is written right into a page has no number, and each look at it gives another
+        # object, so it is told by what it says.
+        key = obj.objgen if obj.is_indirect else obj.unparse()
         if key not in self._fonts:
             try:
                 font = self._fonts[key] = Font(obj, self.shared)
@@ -1157,7 +1163,7 @@ _known: dict[tuple, tuple] = {}
 def _program_key(font: Font) -> tuple:
     try:
         data = font.fd.FontFile2.read_bytes()
-    except pikepdf.PdfError:
+    except (pikepdf.PdfError, UnicodeDecodeError):
         data = font.fd.FontFile2.read_raw_bytes()
     return font.family, hashlib.sha1(data).digest()
 

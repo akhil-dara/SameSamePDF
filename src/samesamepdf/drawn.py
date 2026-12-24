@@ -112,7 +112,7 @@ def pictured(doc, pt: PageText) -> frozenset:
 def _paths(doc, pt, sid, cells):
     """The paths of a stream of which every part lies on an invisible letter."""
     data, left, compared = pt.data(doc, sid), MOST_BYTES, [MOST_COMPARED]
-    for at, end, ctm in sorted((at, end, ctm) for stream, at, end, ctm
+    for at, end, ctm in sorted((at, end, ctm) for stream, at, end, ctm, *_
                                in chain(pt.drawings, pt.curves) if stream == sid):
         for paint in PAINT.finditer(data, at, end):
             a, at = at, paint.end()

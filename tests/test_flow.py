@@ -305,3 +305,65 @@ def test_words_move_down_past_a_doubled_space(space):
     now = " ".join(texts(doc)[:4]).split()
     assert now == " ".join(words).replace("on Tuesday", "on Tuesday and Friday").split()
     assert compare(doc.base, doc.data, doc.state.touched).clean
+
+
+def test_rows_with_a_line_between_them_are_no_paragraph():
+    """Words that do not fit into a cell must not be offered to the row below."""
+    from conftest import table
+
+    from samesamepdf import flow
+    rows = (("Paper of the best kind", "10", "4.50"), ("Paper of the usual kind", "2", "1"),
+            ("Pens", "1", "39.00"))
+    for step in (13, 20):
+        lines = Document(table(rows=rows, step=step)).page_text(0).lines
+        index = next(ln.index for ln in lines if "best" in ln.text)
+        assert flow.paragraph(lines, index)[0] == [index]
+        lines = Document(table("ends", rows=rows, step=step)).page_text(0).lines
+        assert len(flow.paragraph(lines, index)[0]) < 3
+
+
+BLUE, GREY = "0.85 0.92 1 rg", "0.9 g"
+
+
+def shaded(boxes, texts=("One", "Two", "Threes", "Four"), step=20) -> Document:
+    """Lines of text on coloured boxes, given as (colour, left, bottom, right, top)."""
+    ops = [f"{fill} {a} {b} {c - a} {d - b} re f" for fill, a, b, c, d in boxes]
+    ops += ["0 g BT /F1 12 Tf 50 240 Td", *(f"({t}) Tj 0 {-step} Td" for t in texts), "ET"]
+    return Document(raw_pdf("\n".join(ops).encode()))
+
+
+def rows_of(fills, height=20):
+    """A box around each line, or none where there is no colour."""
+    return [(f, 40, 234 - height * k, 240, 234 - height * (k - 1)) for k, f in enumerate(fills) if f]
+
+
+@pytest.mark.parametrize("fills", [
+    (BLUE, "", BLUE, ""), ("", BLUE, "", BLUE), (BLUE, GREY, BLUE, GREY), (BLUE, "1 g", BLUE, "1 g")])
+def test_rows_of_different_colours_are_no_paragraph(fills):
+    doc = shaded(rows_of(fills))
+    lines = doc.page_text(0).lines
+    assert [paragraph(lines, k)[0] for k in range(4)] == [[0], [1], [2], [3]]
+    for k in range(4):
+        result = doc.edit_text(0, k, lines[k].text + " and some more")
+        assert not overflows(lines, result.line, k)
+        doc.undo()
+
+
+@pytest.mark.parametrize("boxes", [
+    rows_of([BLUE] * 4),                                    # one behind each line, as Word shades
+    rows_of(["1 g"] * 4),                                   # nobody sees white on white
+    [(BLUE, 40, 160, 240, 254)],                            # one behind all of them
+    [("1 1 0 rg", 50, 236, 71, 250)],                       # a marker pen over the first words
+    [("1 1 0 rg", 50, 216, 71, 230), ("1 1 0 rg", 50, 196, 88, 210)],
+])
+def test_a_paragraph_on_a_coloured_ground_stays_one(boxes):
+    plain, doc = shaded([]), shaded(boxes)
+    for k in range(4):
+        assert paragraph(doc.page_text(0).lines, k) == paragraph(plain.page_text(0).lines, k)
+    assert len(paragraph(plain.page_text(0).lines, 2)[0]) == 2      # “Threes” and “Four”
+
+
+def test_replacing_does_not_push_words_into_the_next_coloured_row():
+    doc = shaded(rows_of((BLUE, "", BLUE, "")))
+    doc.replace_all("Threes", "Threes and more", True)
+    assert texts(doc) == ["One", "Two", "Threes and more", "Four"]

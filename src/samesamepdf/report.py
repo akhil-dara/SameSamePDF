@@ -20,8 +20,10 @@ def _table(head, rows) -> str:
 
 
 def page(before: tuple[str, bytes], after: tuple[str, bytes], summary: str, facts: list,
-         text: list | None, metadata: list | None, problems: list, objects: list) -> str:
-    """facts: (what, result); text: (page, before, after); metadata: (field, before, after).
+         text: list | None, metadata: list | None, problems: list, objects: list,
+         layout: list = ()) -> str:
+    """facts: (what, result); text: (page, before, after); metadata: (field, before, after);
+    layout: (page, change, what it was about).
 
     text and metadata: None if they were not compared, which is not the same as no difference.
     """
@@ -36,6 +38,8 @@ def page(before: tuple[str, bytes], after: tuple[str, bytes], summary: str, fact
                                    ("Metadata", "Field", metadata, "All metadata is the same.")):
         parts += [f"<h2>{what}</h2>", _table((head, "Before", "After"), rows) if rows else
                   f"<p>{same if rows is not None else 'Not compared.'}</p>"]
+    if layout:
+        parts += ["<h2>Layout</h2>", _table(("Page", "Change", "About"), layout)]
     if objects:
         parts += ["<h2>Objects inside the file that changed</h2>",
                   f"<p>{', '.join(map(str, objects))}</p>"]

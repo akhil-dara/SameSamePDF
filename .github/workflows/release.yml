@@ -1,7 +1,7 @@
 name: Release
 
-# A version tag (v1.0.0) builds the zip and the installer and attaches them to a draft release,
-# to be reviewed and published by hand. "Run workflow" builds the same files without a release.
+# A version tag (v1.0.0) runs the tests, builds the zip and the installer, tries the installer, and
+# publishes them as a release. "Run workflow" builds the same files without a release.
 on:
   push:
     tags: ["v*"]
@@ -75,7 +75,7 @@ jobs:
         with:
           name: SameSamePDF-windows
       - run: >
-          gh release create "$TAG" dist/* --draft --verify-tag
+          gh release create "$TAG" dist/* --verify-tag
           --title "SameSamePDF ${TAG#v}" --notes-file release-notes.md
         env:
           TAG: ${{ github.ref_name }}
